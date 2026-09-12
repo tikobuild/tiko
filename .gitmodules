@@ -1,0 +1,4 @@
+[submodule "postgres"]
+	path = postgres
+	url = git@github.com:burmecia/postgres.git
+	branch = tiko-pg18.6
