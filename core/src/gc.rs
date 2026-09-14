@@ -56,26 +56,29 @@
 //! segment deletion), so a recovered db's sorted `bases/` list stays
 //! monotone non-decreasing and the watermark logic above applies unchanged.
 //!
-//! A db recovered BEFORE the prune existed instead keeps stale high-LSN
-//! old-timeline manifests, which sort ahead of the live low-LSN new-timeline
-//! ones (`bases/` keys order by `(timeline, lsn)`). Its earliest retained
-//! manifest is then stale, and a stale watermark poisons the min-map: R1
-//! would delete chunks the live history still references (an inherited
-//! pre-fork chunk (1,30) vs a stale pin (1,600) loses under ANY version
-//! ordering — the poison is WHICH manifest feeds the map, not how versions
-//! compare). So any db whose sorted manifest LSNs are not non-decreasing is
-//! REGRESSED and skipped entirely: no trim, no watermark, and its whole
-//! chunk namespace is excluded from the sweep (other dbs' watermarks may pin
-//! higher versions for chunks it owns, so map entries with a regressed owner
-//! must not justify deletion either). It still CONTRIBUTES to the min-map —
-//! a regressed branch reads parent chunks at fork-pinned versions — via the
-//! earliest manifest of each of its timelines (the exact per-tag minima for
-//! a linear chain), which can only lower other namespaces' floors. Branches
-//! never regress: their LSNs continue past the fork point, monotone.
+//! The prune is best-effort, so this guard is the safety net for when it does
+//! not run or does not finish: `tiko_pitr` killed between promotion and prune,
+//! or individual manifest deletes failing (warning-only there). Such a db
+//! keeps stale high-LSN old-timeline manifests, which sort ahead of the live
+//! low-LSN new-timeline ones (`bases/` keys order by `(timeline, lsn)`). Its
+//! earliest retained manifest is then stale, and a stale watermark poisons
+//! the min-map: R1 would delete chunks the live history still references (an
+//! inherited pre-fork chunk (1,30) vs a stale pin (1,600) loses under ANY
+//! version ordering — the poison is WHICH manifest feeds the map, not how
+//! versions compare). So any db whose sorted manifest LSNs are not
+//! non-decreasing is REGRESSED and skipped entirely: no trim, no watermark,
+//! and its whole chunk namespace is excluded from the sweep (other dbs'
+//! watermarks may pin higher versions for chunks it owns, so map entries with
+//! a regressed owner must not justify deletion either). It still CONTRIBUTES
+//! to the min-map — a regressed branch reads parent chunks at fork-pinned
+//! versions — via the earliest manifest of each of its timelines (the exact
+//! per-tag minima for a linear chain), which can only lower other namespaces'
+//! floors. Branches never regress: their LSNs continue past the fork point,
+//! monotone.
 //!
-//! Collecting regressed (pre-prune) namespaces instead of skipping them
-//! (v2) needs watermark *selection* by timeline — feed the earliest manifest
-//! PER TIMELINE into the min-merge, horizon = min over the set — plus a
+//! Collecting regressed namespaces instead of skipping them (v2) needs
+//! watermark *selection* by timeline — feed the earliest manifest PER
+//! TIMELINE into the min-merge, horizon = min over the set — plus a
 //! per-timeline trim policy. The `Checkpoint`-valued version map above is a
 //! prerequisite, not a sufficient fix.
 
@@ -207,11 +210,12 @@ pub fn run_gc(storage: &dyn ObjectStorage, cfg: &GcConfig) -> Result<GcReport> {
         // Post-PITR guard: checkpoints sort by (timeline, lsn), and within
         // one timeline manifest LSNs strictly increase (unique keys), so any
         // LSN drop across the sorted list is a timeline regression — the
-        // signature of a PITR recovery that predates recover's
-        // abandoned-future manifest prune. A regressed db's earliest manifest
-        // is a stale old-timeline one whose watermark would poison the
-        // min-map, so skip the db entirely (no trim, no watermark; the sweep
-        // below also excludes its namespace). It still CONTRIBUTES to the
+        // signature of a PITR recovery whose abandoned-future manifest prune
+        // did not run or finish (recover killed between promotion and prune,
+        // or warning-only delete failures there). A regressed db's earliest
+        // manifest is a stale old-timeline one whose watermark would poison
+        // the min-map, so skip the db entirely (no trim, no watermark; the
+        // sweep below also excludes its namespace). It still CONTRIBUTES to the
         // min-map: a regressed branch reads parent chunks at fork-pinned
         // versions, and without those pins R1 could collect versions it still
         // reads from a healthy owner's namespace. The earliest manifest per
@@ -628,10 +632,11 @@ mod tests {
     fn post_pitr_lsn_regression_skips_db() {
         let f = fixture();
         let t = tag(100, 0);
-        // Pre-prune PITR: stale old-timeline manifests at high LSNs survive
-        // next to live new-timeline manifests at low LSNs. Sorted by
-        // (timeline, lsn), the earliest is stale — a poisoned watermark
-        // would delete the live new-timeline chunks below via R1 and R2.
+        // Unfinished post-PITR prune: stale old-timeline manifests at high
+        // LSNs survive next to live new-timeline manifests at low LSNs.
+        // Sorted by (timeline, lsn), the earliest is stale — a poisoned
+        // watermark would delete the live new-timeline chunks below via
+        // R1 and R2.
         put_manifest(&f, 5, ckpt_tl(1, 800), &[(t, cref_tl(5, 1, 700))]);
         put_manifest(&f, 5, ckpt_tl(1, 900), &[(t, cref_tl(5, 1, 800))]);
         put_manifest(&f, 5, ckpt_tl(2, 100), &[(t, cref_tl(5, 2, 50))]);
@@ -730,9 +735,9 @@ mod tests {
     fn regressed_db_still_pins_foreign_chunks_it_reads() {
         let f = fixture();
         let t = tag(100, 0);
-        // db 5 is regressed (pre-prune PITR) and a branch of db 6: its live
-        // tl-2 manifest pins db-6-owned chunk t@(1,300), its stale tl-1
-        // manifest pins t@(1,800). Without those pins in the min-map, db 6's
+        // db 5 is regressed (unfinished post-PITR prune) and a branch of
+        // db 6: its live tl-2 manifest pins db-6-owned chunk t@(1,300), its
+        // stale tl-1 manifest pins t@(1,800). Without those pins in the min-map, db 6's
         // own watermark (pinning t@(1,450)) would let R1 delete t@(1,300)
         // while db 5 still reads it.
         put_manifest(&f, 5, ckpt_tl(1, 900), &[(t, cref_tl(6, 1, 800))]);

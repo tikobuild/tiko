@@ -132,8 +132,9 @@ I/O/cache engine. Key modules:
   below the map minimum, **R2** deletes chunks absent from the map at/below
   their owning db's watermark checkpoint (tombstoned forks, crash garbage);
   unparseable keys and zero-manifest dbs are always kept. Post-PITR databases
-  (an LSN regression across timelines in their sorted `bases/` list — recover
-  restarts at a lower LSN on a new timeline and old manifests survive) are
+  whose sorted `bases/` list shows an LSN regression across timelines
+  (recover's post-promotion manifest prune didn't run or finish, leaving
+  stale high-LSN old-timeline manifests next to live new-timeline ones) are
   skipped entirely for safety: a stale high-LSN watermark would poison the
   min-map and delete live chunks, so their manifests/chunks are not collected
   (v2 candidate). This supersedes the old "base manifests are never deleted"
@@ -272,8 +273,9 @@ recoverability, and on restart the worker reconciles any cache-dirty state.
   skipped entirely (no trim/sweep of their namespace) but still pin the
   foreign chunks they reference; skips are reported. `tiko_pitr recover`
   prunes abandoned-future manifests (> recovery target) after a successful
-  promotion, so regression should only remain possible for namespaces
-  recovered before that fix (or a partially-failed prune). Never touches WAL
+  promotion, but that prune is best-effort — `tiko_pitr` can be killed
+  between promotion and prune, and per-object delete failures are
+  warning-only — so the GC skip is the safety net for an incomplete prune. Never touches WAL
   or `backup/` tarballs.
 - `pitr.rs` — recovery-config helpers (`postgresql.auto.conf` recovery block),
   crash-safe PGDATA snapshot/restore excluding the bulk `tiko/` dir.
