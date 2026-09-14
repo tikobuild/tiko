@@ -10,7 +10,7 @@ use crate::{
     io_control::IoControl,
     manifest::Manifest,
     relfork::{RelFork, RelForkMeta},
-    storage::Storage,
+    storage::{ObjectStorage, Storage},
     timeline::draft::{DRAFT_SPILL_FILE_NAME, SpillFile},
     timeline::{ACTIVE_WINDOW_SIZE, Checkpoint, CheckpointSummary, SegmentId, TimelineSegment},
 };

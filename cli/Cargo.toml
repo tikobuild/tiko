@@ -1,6 +1,6 @@
 [package]
 name = "cli"
-description = "Tiko operator CLI tools: tiko_pitr, tiko_branch, tiko_restore, tiko_tlseg_viewer"
+description = "Tiko operator CLI tools: tiko_pitr, tiko_branch, tiko_restore, tiko_tlseg_viewer, tiko_gc"
 version = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
@@ -23,6 +23,10 @@ path = "src/bin/tiko_restore.rs"
 [[bin]]
 name = "tiko_tlseg_viewer"
 path = "src/bin/tiko_tlseg_viewer.rs"
+
+[[bin]]
+name = "tiko_gc"
+path = "src/bin/tiko_gc.rs"
 
 [dependencies]
 core = { path = "../core" }

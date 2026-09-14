@@ -5,6 +5,8 @@
 # + WAL-replayed rows). Exercises the full tiko_pitr backup/recover flow.
 # Step 7 is a regression test for the compaction fold across the recovery
 # boundary: recovered data must survive folding + active-window eviction.
+# Step 8 verifies recover pruned the abandoned future's base manifests, so the
+# recovered db stays monotone and tiko_gc does not skip it.
 
 set -e  # Exit on any error
 
@@ -104,6 +106,8 @@ echo "--- tiko_pitr backup ---"
 $PG_BIN_DIR/psql -d postgres -c \
   "insert into pitr_test values(201,'after_backup'); checkpoint;"
 TARGET_LSN=$($PG_BIN_DIR/psql -d postgres -Atqc "select pg_current_wal_lsn()")
+TARGET_HEX=$($PG_BIN_DIR/psql -d postgres -Atqc \
+  "select upper(lpad(to_hex(('${TARGET_LSN}'::pg_lsn - '0/0'::pg_lsn)::bigint), 16, '0'))")
 echo "recover target (after first mutation): ${TARGET_LSN}"
 
 # 3b. AFTER the target, UPDATE an existing row (id=50) whose page existed at
@@ -220,6 +224,30 @@ POST=$($PG_BIN_DIR/psql -d postgres -Atqc "select count(*) from post_recovery")
 echo "pitr_test rows: ${COUNT2} (want 201); post_recovery rows: ${POST} (want 10)"
 if [ "${COUNT2}" != "201" ] || [ "${POST}" != "10" ]; then
   echo "PITR FAILED: recovered data did not survive compaction folding (stale fold reverted it)" >&2
+  $PG_BIN_DIR/pg_ctl -D "${TEST_DIR}" -l "${LOG_FILE}" stop -m fast -w 2>/dev/null || true
+  exit 1
+fi
+
+# 8. Post-PITR GC-ability: recover must have pruned the abandoned future's
+#    base manifests (everything above the recovery target on the old
+#    timeline), so the db's manifest list stays monotone and tiko_gc does not
+#    skip it via the post-PITR regression guard.
+echo "--- verify abandoned-future manifests pruned + db is GC-able ---"
+STALE=0
+for m in $(ls "${TIKO_STORAGE_ROOT}/s3sim/12/34/bases/00000001/" 2>/dev/null \
+  | sed -n 's/^\([0-9A-F]\{16\}\)\.manifest$/\1/p'); do
+  # Lexicographic compare is valid on fixed-width hex (awk would misread
+  # "...E0"-style hex as scientific-notation numbers).
+  [[ "${m}" > "${TARGET_HEX}" ]] && STALE=$((STALE + 1))
+done
+if [ "${STALE}" != "0" ]; then
+  echo "PITR FAILED: ${STALE} abandoned-future manifest(s) above the recovery target survived the prune" >&2
+  $PG_BIN_DIR/pg_ctl -D "${TEST_DIR}" -l "${LOG_FILE}" stop -m fast -w 2>/dev/null || true
+  exit 1
+fi
+"${TIKO_BIN_DIR}/tiko_gc" --org "${TIKO_ORG_ID}" | tee "${TEST_WORK_DIR}/gc_after_pitr.out"
+if grep -q "^skipped:" "${TEST_WORK_DIR}/gc_after_pitr.out"; then
+  echo "PITR FAILED: tiko_gc skips the recovered db (bases/ regression remains)" >&2
   $PG_BIN_DIR/pg_ctl -D "${TEST_DIR}" -l "${LOG_FILE}" stop -m fast -w 2>/dev/null || true
   exit 1
 fi

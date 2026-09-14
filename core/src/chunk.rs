@@ -119,12 +119,14 @@ impl ChunkTag {
 /// between `timeline_id: u32` and `lsn: u64`), while the wire encoding is 20
 /// bytes. The wire size is enforced by `encode() -> [u8; 20]`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-pub(crate) struct ChunkRef {
-    /// Branch-scoped id: selects `{org}/chunks/{db_id}/` in the standard bucket.
+pub struct ChunkRef {
+    /// Owning database id: the chunk object lives under `{org}/{db_id}/chunks/`.
+    /// A branch's manifest references parent-owned chunks in place (COW).
     pub db_id: u64,
     /// Timeline on which this chunk version was written.
-    /// Together with `db_id` and `lsn`, uniquely identifies the S3 object:
-    /// `{org}/chunks/{db_id}/{tag}/{timeline_id:08X}/{lsn_hex}`.
+    /// Together with `db_id` and `lsn`, selects the object key
+    /// `{org}/{db_id}/chunks/{timeline_id:08X}/{lsn:016X}/{spc_oid}/{db_oid}/{rel_number}.{fork_number}/{chunk_id}`
+    /// (see `DbNamespace::chunk`).
     pub timeline_id: u32,
     /// Checkpoint LSN at which this chunk version was sealed.
     pub lsn: Lsn,

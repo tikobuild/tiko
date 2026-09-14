@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::Store;
 use crate::{
     db::DbNamespace,
+    env,
     error::{Error, Result},
     manifest::Manifest,
     timeline::{Checkpoint, CheckpointSummary},
@@ -94,6 +95,32 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Delete every base manifest with checkpoint strictly above `target` —
+    /// the abandoned-future manifests left behind by a PITR recover, mirroring
+    /// what [`Self::delete_all_segments`] does for timeline segments. Without
+    /// this, stale high-LSN old-timeline manifests survive next to the live
+    /// new-timeline ones, the sorted `bases/` list regresses, and `tiko_gc`
+    /// must skip the db entirely (its earliest manifest would be a stale
+    /// watermark). Pruning keeps the list monotone so the db stays GC-able.
+    /// Returns the number of manifests deleted.
+    pub fn delete_base_manifests_after(&self, target: Checkpoint) -> Result<u64> {
+        let mut deleted = 0;
+        for ckpt in self.base_manifest_checkpoints(&self.ns, false)? {
+            if ckpt <= target {
+                continue;
+            }
+            let key = self.ns.base_manifest(&ckpt);
+            match self.storage_delete(&key) {
+                Ok(_) => deleted += 1,
+                Err(e) if e.is_not_found() => {}
+                Err(e) => pg_log_warning(format!(
+                    "tiko: failed to delete base manifest {key}: {e}",
+                )),
+            }
+        }
+        Ok(deleted)
     }
 
     /// List every checkpoint recorded across all timeline segment files,
@@ -219,22 +246,66 @@ impl Store {
         Ok((ckpt, bytes))
     }
 
+    /// Base-manifest checkpoints in `ns`, ascending. `visible_only` drops the
+    /// earliest once retention is full (`len > TIKO_GC_MANIFEST_WINDOW`):
+    /// `tiko_gc` trims to window+1 and treats the earliest as a hidden GC
+    /// watermark. Anchoring a recovery at the watermark races the next trim
+    /// (the watermark is deleted mid-recovery and the following chunk sweep
+    /// can collect versions the anchor still points at), so recovery paths
+    /// must not see it. Below the window the earliest is not a trim
+    /// candidate — it survives the next GC run even if a new manifest
+    /// appears — so it stays visible.
+    fn base_manifest_checkpoints(
+        &self,
+        ns: &DbNamespace,
+        visible_only: bool,
+    ) -> Result<Vec<Checkpoint>> {
+        let keys = self.storage_list_prefix(&ns.bases_dir())?;
+        let mut ckpts: Vec<Checkpoint> = keys
+            .iter()
+            .filter_map(|k| ns.parse_base_manifest(k))
+            .collect();
+        ckpts.sort_unstable();
+        ckpts.dedup();
+        let window = env::read_u64_or(env::ENV_TIKO_GC_MANIFEST_WINDOW, 100);
+        if visible_only && ckpts.len() as u64 > window {
+            ckpts.remove(0);
+        }
+        Ok(ckpts)
+    }
+
     // Newest base-manifest key `<= ckpt` in `ns`, or an error if none exists.
     fn newest_base_manifest_at_or_before(
         &self,
         ns: &DbNamespace,
         ckpt: Checkpoint,
+        visible_only: bool,
     ) -> Result<Checkpoint> {
-        let keys = self.storage_list_prefix(&ns.bases_dir())?;
-        keys.iter()
-            .filter_map(|k| ns.parse_base_manifest(k))
+        let ckpts = self.base_manifest_checkpoints(ns, visible_only)?;
+        if ckpts.is_empty() {
+            return Err(Error::other(format!(
+                "no base manifests in db_id={} to anchor recovery",
+                ns.db_id
+            )));
+        }
+        ckpts
+            .into_iter()
             .filter(|c| *c <= ckpt)
             .max_by_key(|c| *c)
             .ok_or_else(|| {
-                Error::other(format!(
-                    "no base manifest at or before {ckpt} in db_id={} to anchor recovery",
-                    ns.db_id
-                ))
+                if visible_only {
+                    Error::other(format!(
+                        "no base manifest at or before {ckpt} in db_id={}: target is outside the \
+                         recovery window (the earliest retained manifest is tiko_gc's hidden \
+                         watermark and cannot anchor recovery)",
+                        ns.db_id
+                    ))
+                } else {
+                    Error::other(format!(
+                        "no base manifest at or before {ckpt} in db_id={} to anchor recovery",
+                        ns.db_id
+                    ))
+                }
             })
     }
 
@@ -250,8 +321,11 @@ impl Store {
     /// deleted — see [`Self::delete_all_segments`]). The atomic publish
     /// (per-PID tmp + rename inside [`Manifest::from_bytes`] → `write_tikm`)
     /// means a crash never leaves a partial file.
+    ///
+    /// The earliest retained manifest (tiko_gc's hidden watermark) is
+    /// excluded from the selection: anchoring here races the next GC trim.
     pub fn materialize_base_manifest_at(&self, ckpt: Checkpoint) -> Result<()> {
-        let target_base = self.newest_base_manifest_at_or_before(&self.ns, ckpt)?;
+        let target_base = self.newest_base_manifest_at_or_before(&self.ns, ckpt, true)?;
         let key = self.ns.base_manifest(&target_base);
         let bytes = self.storage_get(&key)?;
         // `from_bytes` writes the TIKM at `local_root/base_manifest.tikm`.
@@ -285,7 +359,10 @@ impl Store {
         ckpt: Checkpoint,
     ) -> Result<()> {
         let parent_ns = self.ns.for_db(parent_db_id);
-        let target_base = self.newest_base_manifest_at_or_before(&parent_ns, ckpt)?;
+        // Branch seeding uses the unrestricted selection: the seeded manifest
+        // is copied into the branch's own namespace, so a later trim of the
+        // parent's watermark cannot invalidate it.
+        let target_base = self.newest_base_manifest_at_or_before(&parent_ns, ckpt, false)?;
 
         let parent_key = parent_ns.base_manifest(&target_base);
         let bytes = self.storage_get(&parent_key)?;
@@ -317,6 +394,17 @@ impl Store {
         //    not base manifests.
         let mut backups = self.list_backups()?;
         backups.retain(|b| b.ckpt.timeline_id <= timeline);
+        // A backup older than the earliest *visible* base manifest can no
+        // longer anchor a recovery (tiko_gc trimmed the manifests it would
+        // pair with; the earliest retained one is the hidden GC watermark),
+        // so it cannot lower the recoverable window either.
+        if let Some(oldest_visible) = self
+            .base_manifest_checkpoints(&self.ns, true)?
+            .into_iter()
+            .next()
+        {
+            backups.retain(|b| b.ckpt >= oldest_visible);
+        }
         backups.sort_by_key(|b| b.ckpt);
 
         let mut chosen = None;

@@ -2,6 +2,7 @@ use super::Store;
 use crate::{
     error::Result,
     io_control::IoControl,
+    storage::ObjectStorage,
     timeline::draft::DraftFrame,
     timeline::{Checkpoint, CheckpointSummary, TimelineSegment},
 };

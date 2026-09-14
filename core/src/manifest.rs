@@ -120,7 +120,7 @@ pub(crate) struct AppliedManifest {
 ///
 /// Invariant: the local TIKM file at `path` is always valid with entries
 /// sorted ascending by `ChunkTag`.
-pub(crate) struct Manifest {
+pub struct Manifest {
     checkpoint: Checkpoint,
     /// Redo checkpoint of the highest [`CheckpointSummary`] folded into this
     /// base — the LSN from which WAL replay starts when this manifest is used
@@ -261,7 +261,7 @@ impl Manifest {
     }
 
     // Sequential `pread` of all chunk entries starting at `HEADER_SIZE`.
-    fn read_all_entries(&self) -> Result<Vec<(ChunkTag, ChunkRef)>> {
+    pub fn read_all_entries(&self) -> Result<Vec<(ChunkTag, ChunkRef)>> {
         let n = self.entry_count as usize;
         if n == 0 {
             return Ok(Vec::new());
@@ -428,7 +428,7 @@ impl Manifest {
     /// Splitting the work lets the caller interleave the S3 PUT without
     /// holding the manifest lock, and ensures the local file is never
     /// published ahead of S3.
-    pub fn apply_segments(
+    pub(crate) fn apply_segments(
         &self,
         segments: &[CheckpointSummary],
         db_id: u64,
@@ -564,7 +564,7 @@ impl Manifest {
     /// returned `Manifest` in via `Arc` replacement; existing `Arc<Manifest>`
     /// holders keep reading the old state through their FD until they drop
     /// their `Arc`.
-    pub fn commit_applied(&self, applied: AppliedManifest) -> Result<Self> {
+    pub(crate) fn commit_applied(&self, applied: AppliedManifest) -> Result<Self> {
         let file = write_tikm(
             &self.path,
             applied.checkpoint,

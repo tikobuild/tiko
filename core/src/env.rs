@@ -21,6 +21,11 @@ pub const ENV_DB_ID: &str = "TIKO_DB_ID";
 /// Environment variable for how often the compactor worker should materialize a new base manifest, in seconds (default: 3600).
 pub const ENV_COMPACT_INTERVAL_SECS: &str = "TIKO_COMPACT_INTERVAL_SECS";
 
+/// Environment variable for how many *visible* base manifests `tiko_gc`
+/// retains per database; one extra hidden watermark manifest is kept below
+/// them (window+1 total). Default: 100.
+pub const ENV_TIKO_GC_MANIFEST_WINDOW: &str = "TIKO_GC_MANIFEST_WINDOW";
+
 pub fn read_u64(name: &str) -> Result<u64> {
     env::var(name)
         .map_err(|_| Error::other(format!("environment variable {name} must be set")))?

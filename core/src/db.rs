@@ -46,7 +46,7 @@ impl DbNamespace {
     /// Derive the namespace of another database in the same org — the COW
     /// mechanism: a branch resolves chunks owned by its parent
     /// (`ChunkRef.db_id`) straight from the parent's namespace.
-    pub(crate) fn for_db(&self, db_id: u64) -> DbNamespace {
+    pub fn for_db(&self, db_id: u64) -> DbNamespace {
         DbNamespace::new(self.org_id, db_id)
     }
 
@@ -83,7 +83,7 @@ impl DbNamespace {
     // ── Base manifest keys ────────────────────────────
 
     /// Listing prefix for all base manifests: `{ns}/bases/`.
-    pub(crate) fn bases_dir(&self) -> String {
+    pub fn bases_dir(&self) -> String {
         format!("{ns}/bases/", ns = self)
     }
 
@@ -104,8 +104,8 @@ impl DbNamespace {
         let rel = key.strip_prefix(&self.bases_dir())?;
         let (tl_hex, rest) = rel.split_once('/')?;
         let lsn_hex = rest.strip_suffix(".manifest")?;
-        let timeline_id = TimelineId::from_hex(tl_hex).ok()?;
-        let lsn = Lsn::from_hex(lsn_hex).ok()?;
+        let timeline_id = TimelineId::from_hex(fixed_width_hex(tl_hex, 8)?).ok()?;
+        let lsn = Lsn::from_hex(fixed_width_hex(lsn_hex, 16)?).ok()?;
         Some(Checkpoint::new(timeline_id, lsn))
     }
 
@@ -202,6 +202,67 @@ impl DbNamespace {
             timeline_id.to_hex()
         )
     }
+}
+
+/// Parsed form of a chunk object key — the mirror image of
+/// [`DbNamespace::chunk`]:
+/// `{org}/{db}/chunks/{tl:08X}/{lsn:016X}/{spc_oid}/{db_oid}/{rel_number}.{fork_number}/{chunk_id}`.
+/// `db_id` is the OWNING database (a branch's manifest references chunks
+/// under a parent's `db_id`); `lsn` is the chunk version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkKeyParts {
+    pub db_id: u64,
+    pub timeline_id: TimelineId,
+    pub lsn: Lsn,
+    pub tag: ChunkTag,
+}
+
+/// `s` if it is exactly `width` chars of uppercase hex — the shape the key
+/// builders emit (`{:08X}` / `{:016X}`). Parsers feed delete paths, so they
+/// must be at least as strict as the builders they mirror: a looser match
+/// would treat foreign keys as Tiko objects.
+fn fixed_width_hex(s: &str, width: usize) -> Option<&str> {
+    if s.len() == width
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+/// Parse a full chunk object key into its parts. Returns `None` for any key
+/// not matching the [`DbNamespace::chunk`] layout — callers scanning a mixed
+/// listing must keep (never delete) unparseable keys.
+pub fn parse_chunk_key(key: &str) -> Option<ChunkKeyParts> {
+    let mut segs = key.split('/');
+    let _org_id: u64 = segs.next()?.parse().ok()?;
+    let db_id = segs.next()?.parse().ok()?;
+    if segs.next()? != "chunks" {
+        return None;
+    }
+    let timeline_id = TimelineId::from_hex(fixed_width_hex(segs.next()?, 8)?).ok()?;
+    let lsn = Lsn::from_hex(fixed_width_hex(segs.next()?, 16)?).ok()?;
+    let spc_oid = segs.next()?.parse().ok()?;
+    let db_oid = segs.next()?.parse().ok()?;
+    let (rel_number, fork_number) = segs.next()?.split_once('.')?;
+    let tag = ChunkTag {
+        spc_oid,
+        db_oid,
+        rel_number: rel_number.parse().ok()?,
+        fork_number: fork_number.parse().ok()?,
+        chunk_id: segs.next()?.parse().ok()?,
+    };
+    if segs.next().is_some() {
+        return None;
+    }
+    Some(ChunkKeyParts {
+        db_id,
+        timeline_id,
+        lsn,
+        tag,
+    })
 }
 
 /// Parse a timeline history filename (`{tli:08X}.history`) into its timeline id.
@@ -340,5 +401,87 @@ mod tests {
             ns().chunk_base(&tag, &chunk_ref),
             "12/7/chunks/00000001/0000000003000028/1663/5/2619.0/42"
         );
+    }
+
+    #[test]
+    fn parse_chunk_key_round_trips_builder() {
+        let tag = ChunkTag {
+            spc_oid: 1663,
+            db_oid: 5,
+            rel_number: 2619,
+            fork_number: 0,
+            chunk_id: 42,
+        };
+        let key = ns().chunk(&tag, &ckpt(1, 0x3000028));
+        assert_eq!(
+            parse_chunk_key(&key),
+            Some(ChunkKeyParts {
+                db_id: 5,
+                timeline_id: TimelineId::new(1),
+                lsn: Lsn::new(0x3000028),
+                tag,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_chunk_key_rejects_foreign_or_malformed_keys() {
+        // Well-formed key with a negative fork number still parses (ForkNumber
+        // is i32), but every other shape deviation is rejected.
+        assert_eq!(
+            parse_chunk_key("12/5/chunks/00000001/0000000003000028/1663/5/2619.-1/42")
+                .map(|p| p.tag.fork_number),
+            Some(-1)
+        );
+        // Too few / too many segments.
+        assert_eq!(
+            parse_chunk_key("12/5/chunks/00000001/0000000003000028/1663/5/2619.0"),
+            None
+        );
+        assert_eq!(
+            parse_chunk_key("12/5/chunks/00000001/0000000003000028/1663/5/2619.0/42/extra"),
+            None
+        );
+        // Wrong literal segment, non-hex checkpoint fields, non-numeric ids.
+        assert_eq!(
+            parse_chunk_key("12/5/timeline/00000001/0000000003000028/1663/5/2619.0/42"),
+            None
+        );
+        assert_eq!(
+            parse_chunk_key("12/5/chunks/zz/0000000003000028/1663/5/2619.0/42"),
+            None
+        );
+        assert_eq!(
+            parse_chunk_key("12/5/chunks/00000001/xyz/1663/5/2619.0/42"),
+            None
+        );
+        // Hex fields must match the builder's fixed width and case exactly.
+        assert_eq!(
+            parse_chunk_key("12/5/chunks/1/0000000003000028/1663/5/2619.0/42"),
+            None
+        );
+        assert_eq!(
+            parse_chunk_key("12/5/chunks/00000001/3000028/1663/5/2619.0/42"),
+            None
+        );
+        assert_eq!(
+            parse_chunk_key("12/5/chunks/0000000a/0000000003000028/1663/5/2619.0/42"),
+            None
+        );
+        assert_eq!(
+            parse_chunk_key("12/x/chunks/00000001/0000000003000028/1663/5/2619.0/42"),
+            None
+        );
+        // Missing `.fork` separator in the relfile segment.
+        assert_eq!(
+            parse_chunk_key("12/5/chunks/00000001/0000000003000028/1663/5/2619/42"),
+            None
+        );
+        // Other key families under the same namespace are not chunk keys.
+        assert_eq!(
+            parse_chunk_key("12/5/bases/00000001/0000000003000028.manifest"),
+            None
+        );
+        assert_eq!(parse_chunk_key("12/5/db_meta.json"), None);
     }
 }

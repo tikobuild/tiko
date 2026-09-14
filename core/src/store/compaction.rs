@@ -4,6 +4,7 @@ use super::Store;
 use crate::{
     error::{Error, Result},
     io_control::IoControl,
+    storage::ObjectStorage,
     timeline::{Checkpoint, CheckpointSummary, SegmentId},
 };
 use pgsys::common::recovery_in_progress;

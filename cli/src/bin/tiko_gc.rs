@@ -1,0 +1,146 @@
+//! `tiko_gc` — garbage-collect base manifests and superseded chunk versions.
+//!
+//! Dry-run by default: computes and prints the full report but performs no
+//! deletions. Pass `--execute` to actually delete. See `core::gc` for the
+//! algorithm (watermark rules R1/R2, window+1 manifest retention with a
+//! hidden watermark manifest).
+//!
+//! Storage is located via `TIKO_STORAGE_ROOT` (default `$PGDATA/tiko`); the
+//! org comes from `--org` or `TIKO_ORG_ID`. Unlike `tiko_pitr`, this tool
+//! needs no `TIKO_DB_ID`/`TIKO_LOCAL_PATH` — it operates org-wide and never
+//! touches a live database's local state.
+
+use std::process::exit;
+
+use clap::Parser;
+
+use core::env;
+use core::error::{Error, Result};
+use core::gc::{GcConfig, GcReport, run_gc};
+use core::storage::Storage;
+
+// Standalone process (not loaded into the postmaster); `cli::pg_stubs` supplies
+// the PG symbols that `core` transitively references. See `tiko_restore`.
+extern crate cli;
+
+#[derive(Parser)]
+#[command(
+    name = "tiko_gc",
+    about = "Garbage-collect Tiko base manifests and superseded chunk versions"
+)]
+struct Args {
+    /// Org id to GC. Defaults to TIKO_ORG_ID.
+    #[arg(long)]
+    org: Option<u64>,
+    /// Visible base manifests retained per database; one extra hidden
+    /// watermark manifest is kept below them. Must be >= 1. Defaults to
+    /// TIKO_GC_MANIFEST_WINDOW or 100.
+    #[arg(long)]
+    window: Option<u64>,
+    /// Actually delete objects. Default is a dry run: report only.
+    #[arg(long)]
+    execute: bool,
+    /// Emit the report as a single JSON object instead of text.
+    #[arg(long)]
+    json: bool,
+}
+
+fn run(args: &Args) -> Result<()> {
+    let org_id = match args.org {
+        Some(id) => id,
+        None => env::read_u64(env::ENV_ORG_ID)?,
+    };
+    let window = args
+        .window
+        .unwrap_or_else(|| env::read_u64_or(env::ENV_TIKO_GC_MANIFEST_WINDOW, 100));
+
+    let storage = Storage::new(&core::storage_root_path());
+    let report = run_gc(
+        &storage,
+        &GcConfig {
+            org_id,
+            window,
+            dry_run: !args.execute,
+        },
+    )?;
+
+    if args.json {
+        let s = serde_json::to_string_pretty(&report)
+            .map_err(|e| Error::other(format!("json encode error: {e}")))?;
+        println!("{s}");
+    } else {
+        print_human(&report);
+    }
+    Ok(())
+}
+
+fn print_human(report: &GcReport) {
+    let trimmed = if report.dry_run { "would trim" } else { "trimmed" };
+    let deleted = if report.dry_run {
+        "would delete"
+    } else {
+        "deleted"
+    };
+
+    println!("org_id:     {}", report.org_id);
+    println!(
+        "window:     {} visible manifest(s) + 1 hidden watermark per db",
+        report.window
+    );
+    println!(
+        "mode:       {}",
+        if report.dry_run {
+            "dry-run (nothing deleted)"
+        } else {
+            "execute"
+        }
+    );
+    for s in &report.skipped_dbs {
+        println!("skipped:    db {} — {}", s.db_id, s.reason);
+    }
+
+    for db in &report.dbs {
+        println!();
+        println!("db {}", db.db_id);
+        match db.watermark {
+            Some(wm) => println!("  watermark:  {wm}"),
+            None => match report.skipped_dbs.iter().find(|s| s.db_id == db.db_id) {
+                Some(s) => println!("  skipped:    {}", s.reason),
+                None => println!("  watermark:  none (no manifests — skipped)"),
+            },
+        }
+        if !db.references.is_empty() {
+            println!("  references: {:?}", db.references);
+        }
+        println!(
+            "  manifests:  {} found, {} {}",
+            db.manifests_found, db.manifests_trimmed, trimmed
+        );
+        println!(
+            "  chunks:     {} scanned, {} {}, {} kept",
+            db.chunks_scanned, db.chunks_deleted, deleted, db.chunks_kept
+        );
+    }
+
+    println!();
+    println!(
+        "total:      {} manifest(s) {}, {} chunk(s) scanned, {} {}, {} kept",
+        report.manifests_trimmed,
+        trimmed,
+        report.chunks_scanned,
+        report.chunks_deleted,
+        deleted,
+        report.chunks_kept
+    );
+    for w in &report.warnings {
+        println!("warning:    {w}");
+    }
+}
+
+fn main() {
+    let args = Args::parse();
+    if let Err(e) = run(&args) {
+        eprintln!("tiko_gc: {e}");
+        exit(1);
+    }
+}

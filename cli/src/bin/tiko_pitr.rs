@@ -615,6 +615,27 @@ fn recover_inner(
     // when the recovered instance comes online (and keeps `recover` from
     // leaving a running primary the caller may not be ready to serve).
     cli::pgops::stop_pg(pg_ctl, pgdata)?;
+
+    // Prune the abandoned future's base manifests, mirroring the segment
+    // deletion above: nothing past the recovery target is part of the new
+    // history, so those manifests are dead weight that would regress the
+    // sorted `bases/` list (stale high-LSN old-timeline entries ahead of live
+    // low-LSN new-timeline ones) and force tiko_gc to skip this db. Done only
+    // after a successful promotion: a failed recovery then leaves storage
+    // untouched, and mid-recovery the regressed list is protected by
+    // tiko_gc's regression guard. Boundary: the exact target for --lsn; the
+    // backup checkpoint for --time (the replayed endpoint LSN is unknown up
+    // front — pruning a little deeper is safe, the kept list stays monotone).
+    // Manifests created post-promotion are on the new timeline and always
+    // sort above the boundary, so they are never pruned.
+    let prune_after = match target {
+        pitr::RecoveryTarget::Lsn(lsn) => Checkpoint::new(timeline, *lsn),
+        pitr::RecoveryTarget::Time(_) => base_ckpt,
+    };
+    let pruned = store.delete_base_manifests_after(prune_after)?;
+    if pruned > 0 {
+        eprintln!("tiko_pitr: pruned {pruned} abandoned-future base manifest(s)");
+    }
     Ok(())
 }
 

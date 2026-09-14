@@ -3,6 +3,7 @@ pub mod chunk;
 mod db;
 pub mod env;
 pub mod error;
+pub mod gc;
 pub mod io;
 pub mod manifest;
 pub mod relfork;
@@ -12,7 +13,7 @@ pub mod timeline;
 pub mod utils;
 
 pub use chunk::{BLOCKS_PER_CHUNK, CHUNK_TAG_SIZE, ChunkTag};
-pub use db::{DbNamespace, parse_timeline_history_name};
+pub use db::{ChunkKeyParts, DbNamespace, parse_chunk_key, parse_timeline_history_name};
 pub use env::{local_path, storage_root_path};
 pub use error::{Error, Result};
 pub use io::io_control;

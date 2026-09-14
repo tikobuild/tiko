@@ -25,7 +25,8 @@ Requires Rust 1.88+ (edition 2024). PostgreSQL 18 is a git submodule under
 
 Other suites: `run_large_data_test.sh` (large data), `run_minimal_test.sh` (minimal
 initdb/boot/write/shutdown e2e), `run_pg_test.sh`
-(PG regression), `run_pitr_test.sh` (PITR), `run_branch_test.sh` (COW branching).
+(PG regression), `run_pitr_test.sh` (PITR), `run_branch_test.sh` (COW branching),
+`run_gc_test.sh` (tiko_gc manifest trim + chunk sweep e2e).
 
 Individual crates:
 
@@ -68,7 +69,7 @@ tiko/
 ├── core/         # storage layer: chunks, manifests, store, I/O engine
 ├── smgr/         # tikosmgr — PostgreSQL storage manager (staticlib+rlib, linked into PG)
 ├── worker/       # tikoworker — background worker (cdylib+rlib, shared_preload_libraries)
-├── cli/          # operator CLIs: tiko_pitr, tiko_branch, tiko_restore, tiko_tlseg_viewer
+├── cli/          # operator CLIs: tiko_pitr, tiko_branch, tiko_restore, tiko_tlseg_viewer, tiko_gc
 ```
 
 ```
@@ -123,6 +124,20 @@ I/O/cache engine. Key modules:
 - `env.rs` — env var parsing, incl. `TIKO_LOCAL_PATH` for the small local state
   dir (base-manifest cache file, draft spill file — not block data), plus
   `storage_root_path()`/`local_path()`.
+- `gc.rs` — org-wide garbage collection engine behind `tiko_gc`
+  (`run_gc(storage, GcConfig) -> GcReport`). Trims each db's base manifests to
+  `window+1` (the extra one is a hidden watermark manifest, invisible to
+  recovery anchoring), decodes every db's watermark manifest into a
+  min-LSN-per-chunk map, then sweeps chunk objects: **R1** deletes versions
+  below the map minimum, **R2** deletes chunks absent from the map at/below
+  their owning db's watermark checkpoint (tombstoned forks, crash garbage);
+  unparseable keys and zero-manifest dbs are always kept. Post-PITR databases
+  (an LSN regression across timelines in their sorted `bases/` list — recover
+  restarts at a lower LSN on a new timeline and old manifests survive) are
+  skipped entirely for safety: a stale high-LSN watermark would poison the
+  min-map and delete live chunks, so their manifests/chunks are not collected
+  (v2 candidate). This supersedes the old "base manifests are never deleted"
+  posture — they are now trimmed to the window.
 
 ### `smgr` (crate `smgr`, lib `tikosmgr`) — storage manager interface
 Implements the PG `smgr` interface (`smgr_impl/*.rs`: open, close, create,
@@ -163,8 +178,9 @@ running `main_loop`. Structure:
   superseded timeline segments into a new base manifest and deletes the
   now-redundant segment objects, both on a periodic tick and on basebackup
   requests relayed from `main_loop` (`TimelineState::compaction_request`).
-  This is the only GC-like behavior: **no chunk/WAL/orphan GC exists**, and no
-  org deletion mechanism (the old `org.rs` soft-delete module was removed).
+  Chunk/base-manifest GC lives in the separate `tiko_gc` CLI (see below); WAL
+  retention and org deletion do not exist (the old `org.rs` soft-delete module
+  was removed).
 
 ### Shared Memory IPC & Slot State Machine
 An `IoControl`-style shared struct lives in PG shared memory. Per-backend slot
@@ -230,7 +246,9 @@ recoverability, and on restart the worker reconciles any cache-dirty state.
 - `tiko_pitr` — `list` (available recovery points), `backup` (runs
   `pg_basebackup`, uploads tarball under the `backup/` key prefix),
   `recover --time|--lsn [--timeline]` (installs the backup's base manifest,
-  replays WAL, promotes, leaves the instance stopped), `restart`.
+  deletes timeline segments and abandoned-future base manifests above the
+  recovery target, replays WAL, promotes, leaves the instance stopped),
+  `restart`.
 - `tiko_branch` — `backup` (runs `pg_basebackup -X stream` against the running
   parent, forming a base manifest at that LSN via `CHECKPOINT_CAUSE_BASEBACKUP`,
   packs into `tar.zst`), `restore` (unpacks into a fresh branch PGDATA and seeds
@@ -241,6 +259,22 @@ recoverability, and on restart the worker reconciles any cache-dirty state.
   (`tiko_restore %f %p`), reading sealed-segment or in-flight `.chunks/` WAL
   objects written by `wal_receiver`.
 - `tiko_tlseg_viewer` — inspects timeline/segment objects.
+- `tiko_gc` — org-wide garbage collection (`core::gc`). Dry-run by default;
+  `--execute` deletes. Retains `window` visible base manifests + 1 hidden
+  watermark manifest per db (`--window` / `TIKO_GC_MANIFEST_WINDOW`, default
+  100); the watermark manifest is excluded from PITR anchoring once
+  retention is full, so an in-flight recovery can't be pointed at chunks the
+  next trim frees. Chunk
+  sweep applies watermark rules R1 (below the min version any db's watermark
+  pins — versions are full `(timeline, lsn)` checkpoints, not bare LSNs) and
+  R2 (unreferenced at/below the owning db's watermark). Databases
+  showing an LSN regression across timelines in `bases/` (post-PITR) are
+  skipped entirely (no trim/sweep of their namespace) but still pin the
+  foreign chunks they reference; skips are reported. `tiko_pitr recover`
+  prunes abandoned-future manifests (> recovery target) after a successful
+  promotion, so regression should only remain possible for namespaces
+  recovered before that fix (or a partially-failed prune). Never touches WAL
+  or `backup/` tarballs.
 - `pitr.rs` — recovery-config helpers (`postgresql.auto.conf` recovery block),
   crash-safe PGDATA snapshot/restore excluding the bulk `tiko/` dir.
 - `pg_stubs.rs` — standalone binaries statically link `core`/`pgsys`, which
