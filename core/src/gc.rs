@@ -49,41 +49,50 @@
 //! never collected — the watermark scheme trades that for safety. Sealed WAL
 //! and `backup/` tarballs are out of scope.
 //!
-//! # Post-PITR regression guard (safety net)
+//! # Post-PITR regression: degraded sweep
 //!
-//! `tiko_pitr recover` restarts a db at a LOWER LSN on a NEW timeline, and
-//! prunes every base manifest above the recovery target (mirroring its
-//! segment deletion), so a recovered db's sorted `bases/` list stays
-//! monotone non-decreasing and the watermark logic above applies unchanged.
+//! `tiko_pitr recover` restarts a db at a LOWER LSN on a NEW timeline and
+//! prunes every base manifest above the recovery target (fatal-with-retry,
+//! and re-drivable afterwards via `tiko_pitr prune`), so a recovered db's
+//! sorted `bases/` list stays monotone non-decreasing and the watermark
+//! logic above applies unchanged.
 //!
-//! The prune is best-effort, so this guard is the safety net for when it does
-//! not run or does not finish: `tiko_pitr` killed between promotion and prune,
-//! or individual manifest deletes failing (warning-only there). Such a db
-//! keeps stale high-LSN old-timeline manifests, which sort ahead of the live
-//! low-LSN new-timeline ones (`bases/` keys order by `(timeline, lsn)`). Its
-//! earliest retained manifest is then stale, and a stale watermark poisons
-//! the min-map: R1 would delete chunks the live history still references (an
-//! inherited pre-fork chunk (1,30) vs a stale pin (1,600) loses under ANY
-//! version ordering — the poison is WHICH manifest feeds the map, not how
-//! versions compare). So any db whose sorted manifest LSNs are not
-//! non-decreasing is REGRESSED and skipped entirely: no trim, no watermark,
-//! and its whole chunk namespace is excluded from the sweep (other dbs'
-//! watermarks may pin higher versions for chunks it owns, so map entries with
-//! a regressed owner must not justify deletion either). It still CONTRIBUTES
-//! to the min-map — a regressed branch reads parent chunks at fork-pinned
-//! versions — via the earliest manifest of each of its timelines (the exact
-//! per-tag minima for a linear chain), which can only lower other namespaces'
-//! floors. Branches never regress: their LSNs continue past the fork point,
-//! monotone.
+//! When a db is STILL found regressed — the prune was interrupted (recover
+//! killed between promotion and prune) and never re-driven — GC does not
+//! skip it. Stale high-LSN old-timeline manifests sort ahead of the live
+//! low-LSN new-timeline ones (`bases/` keys order by `(timeline, lsn)`), so
+//! the single-earliest watermark would be stale and poison the min-map (R1
+//! deleting chunks the live history still references — an inherited
+//! pre-fork chunk (1,30) vs a stale pin (1,600) loses under ANY version
+//! ordering; the poison is WHICH manifest feeds the map, not how versions
+//! compare). Instead the db runs DEGRADED:
+//! - **no manifest trim** — the window rule sorts by `(timeline, lsn)` and
+//!   would delete valid pre-branch ancestors before the stale entries.
+//!   Manifest repair is `tiko_pitr prune`'s job ([`stale_manifests`]).
+//! - **chunks are swept** against the earliest manifest of EACH timeline:
+//!   pins are non-decreasing along a single timeline, so merging the
+//!   per-timeline earliests yields exact per-tag minima, and the live
+//!   timeline re-pins inherited low versions, dragging the merged floor
+//!   back down to safety. The R2 horizon is the earliest manifest overall
+//!   (always the min of the per-timeline set). Chunks referenced only by
+//!   the stale manifests (the abandoned future's own data) stay pinned
+//!   while the stale manifests exist.
 //!
-//! Collecting regressed namespaces instead of skipping them (v2) needs
-//! watermark *selection* by timeline — feed the earliest manifest PER
-//! TIMELINE into the min-merge, horizon = min over the set — plus a
-//! per-timeline trim policy. The `Checkpoint`-valued version map above is a
-//! prerequisite, not a sufficient fix.
+//! **Auto-repair** (default; `GcConfig::auto_repair`): instead of running
+//! degraded, GC first deletes the stale manifests itself
+//! ([`stale_manifests`]) and treats the db as healthy on the now-monotone
+//! list. That is strictly better than the degraded sweep: the stale
+//! manifests a new recovery could wrongly anchor on are gone, the
+//! post-repair watermark sits LOWER than the degraded horizon (so R2
+//! deletes less), and the abandoned-future chunks the stale manifests used
+//! to pin become collectable. A repair delete failure falls back to the
+//! degraded sweep for that db (a partially repaired list may still be
+//! regressed); `tiko_pitr prune` remains the manual repair path. Branches
+//! never regress: their LSNs continue past the fork point, monotone.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use pgsys::lsn::Lsn;
 use pgsys::timeline_id::TimelineId;
 use serde::Serialize;
 
@@ -103,12 +112,30 @@ pub struct GcConfig {
     pub window: u64,
     /// Compute and report everything but perform no deletions.
     pub dry_run: bool,
+    /// Delete stale manifests from post-PITR regressed dbs up front
+    /// ([`stale_manifests`]) and treat them as healthy, instead of running
+    /// them in degraded mode. A repair delete failure falls back to degraded
+    /// mode for that db.
+    pub auto_repair: bool,
+}
+
+/// How a database participated in the pass (see module docs).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GcDbMode {
+    /// Monotone manifest list: normal trim + single-watermark sweep.
+    #[default]
+    Healthy,
+    /// LSN regression across timelines (interrupted post-PITR prune): no
+    /// manifest trim; chunks swept against per-timeline watermarks.
+    Degraded,
 }
 
 /// Per-database outcome folded into [`GcReport::dbs`].
 #[derive(Debug, Default, Serialize)]
 pub struct DbGcReport {
     pub db_id: u64,
+    pub mode: GcDbMode,
     /// Checkpoint of the earliest retained base manifest (the GC watermark);
     /// `None` when the db has no manifests and is skipped.
     pub watermark: Option<Checkpoint>,
@@ -119,22 +146,29 @@ pub struct DbGcReport {
     pub manifests_found: u64,
     /// Manifests deleted (or that would be deleted, when `dry_run`).
     pub manifests_trimmed: u64,
+    /// Stale manifests deleted by auto-repair (or that would be, when
+    /// `dry_run`).
+    pub manifests_repaired: u64,
     pub chunks_scanned: u64,
     /// Chunk objects deleted (or that would be deleted, when `dry_run`).
     pub chunks_deleted: u64,
     pub chunks_kept: u64,
 }
 
-/// A database excluded from the pass for safety, with the reason.
+/// A database found post-PITR regressed at pass start (see module docs):
+/// either auto-repaired and then treated as healthy, or run in degraded
+/// mode (auto-repair disabled, or a repair delete failed).
 #[derive(Debug, Serialize)]
-pub struct SkippedDb {
+pub struct DegradedDb {
     pub db_id: u64,
     pub reason: &'static str,
+    /// True when auto-repair deleted this db's stale manifests this pass.
+    pub repaired: bool,
 }
 
-/// Skip reason recorded for post-PITR regressed databases (see module docs).
-const SKIP_REASON_LSN_REGRESSION: &str =
-    "LSN regression across timelines (post-PITR); skipped for safety";
+/// Degraded-mode reason for post-PITR regressed databases (see module docs).
+const DEGRADED_REASON_LSN_REGRESSION: &str = "LSN regression across timelines (interrupted post-PITR prune); chunks swept, manifests not \
+     trimmed — run `tiko_pitr prune` to repair";
 
 /// Outcome of one [`run_gc`] pass. Deletion counters reflect what an
 /// `--execute` run did (or what a dry run *would* do).
@@ -144,15 +178,52 @@ pub struct GcReport {
     pub window: u64,
     pub dry_run: bool,
     pub dbs: Vec<DbGcReport>,
-    /// Databases skipped for safety (post-PITR LSN regression); nothing in
-    /// their namespace was trimmed or swept.
-    pub skipped_dbs: Vec<SkippedDb>,
+    /// Databases found regressed (post-PITR LSN regression) at pass start:
+    /// auto-repaired when enabled, otherwise swept in degraded mode.
+    pub degraded_dbs: Vec<DegradedDb>,
     pub manifests_trimmed: u64,
+    /// Stale manifests deleted by auto-repair (or that would be, when
+    /// `dry_run`).
+    pub manifests_repaired: u64,
     pub chunks_scanned: u64,
     pub chunks_deleted: u64,
     pub chunks_kept: u64,
     /// Non-fatal anomalies: unparseable keys kept, individual delete failures.
     pub warnings: Vec<String>,
+}
+
+/// True when a db's sorted base-manifest checkpoints are not non-decreasing
+/// in LSN — the signature of an interrupted post-PITR prune (see module
+/// docs). Within one timeline manifest LSNs strictly increase (unique keys),
+/// so any drop straddles a timeline boundary.
+pub fn is_regressed(ckpts: &[Checkpoint]) -> bool {
+    ckpts.windows(2).any(|w| w[1].lsn < w[0].lsn)
+}
+
+/// The base manifests whose deletion restores a monotone list: every manifest
+/// whose LSN exceeds the earliest manifest of the next timeline present.
+/// Recover's prune deletes everything above the recovery target, and the next
+/// timeline's earliest manifest sits at or after that target, so this is a
+/// conservative subset — valid pre-branch ancestors are never deleted.
+/// Stateless and idempotent; used both by GC auto-repair and by
+/// `tiko_pitr prune` to re-drive an interrupted post-recover prune.
+/// Empty iff the list is not regressed.
+pub fn stale_manifests(ckpts: &[Checkpoint]) -> Vec<Checkpoint> {
+    let mut earliest_per_tl: BTreeMap<TimelineId, Lsn> = BTreeMap::new();
+    for c in ckpts {
+        earliest_per_tl.entry(c.timeline_id).or_insert(c.lsn);
+    }
+    let tls: Vec<(TimelineId, Lsn)> = earliest_per_tl.into_iter().collect();
+    ckpts
+        .iter()
+        .filter(|c| {
+            tls.iter()
+                .position(|(t, _)| *t == c.timeline_id)
+                .and_then(|i| tls.get(i + 1))
+                .is_some_and(|(_, next_earliest)| c.lsn > *next_earliest)
+        })
+        .copied()
+        .collect()
 }
 
 /// Run one org-wide GC pass against `storage`. See the module docs for the
@@ -185,9 +256,8 @@ pub fn run_gc(storage: &dyn ObjectStorage, cfg: &GcConfig) -> Result<GcReport> {
 
     // ── Manifest trim + watermark selection ─────────────────────────────
     let mut watermarks: HashMap<u64, Checkpoint> = HashMap::new();
-    let mut regressed: HashSet<u64> = HashSet::new();
     // Manifests to decode into the min-map, per db: the single watermark for
-    // healthy dbs, the earliest manifest of each timeline for regressed ones.
+    // healthy dbs, the earliest manifest of each timeline for degraded ones.
     let mut decode_sets: HashMap<u64, Vec<Checkpoint>> = HashMap::new();
     let mut dbs: BTreeMap<u64, DbGcReport> = BTreeMap::new();
     for db_id in db_ids {
@@ -207,34 +277,84 @@ pub fn run_gc(storage: &dyn ObjectStorage, cfg: &GcConfig) -> Result<GcReport> {
             ..Default::default()
         };
 
-        // Post-PITR guard: checkpoints sort by (timeline, lsn), and within
-        // one timeline manifest LSNs strictly increase (unique keys), so any
-        // LSN drop across the sorted list is a timeline regression — the
-        // signature of a PITR recovery whose abandoned-future manifest prune
-        // did not run or finish (recover killed between promotion and prune,
-        // or warning-only delete failures there). A regressed db's earliest
-        // manifest is a stale old-timeline one whose watermark would poison
-        // the min-map, so skip the db entirely (no trim, no watermark; the
-        // sweep below also excludes its namespace). It still CONTRIBUTES to the
-        // min-map: a regressed branch reads parent chunks at fork-pinned
-        // versions, and without those pins R1 could collect versions it still
-        // reads from a healthy owner's namespace. The earliest manifest per
-        // timeline yields the exact per-tag minima (pins are non-decreasing
-        // along a linear timeline), and merging can only lower floors —
-        // strictly conservative.
-        if ckpts.windows(2).any(|w| w[1].lsn < w[0].lsn) {
-            regressed.insert(db_id);
-            report.skipped_dbs.push(SkippedDb {
-                db_id,
-                reason: SKIP_REASON_LSN_REGRESSION,
-            });
-            let mut earliest_per_tl: BTreeMap<TimelineId, Checkpoint> = BTreeMap::new();
-            for c in &ckpts {
-                earliest_per_tl.entry(c.timeline_id).or_insert(*c);
+        // Post-PITR regression (see module docs): recover's manifest prune
+        // was interrupted and never re-driven. With auto-repair, delete the
+        // stale old-timeline manifests up front (`stale_manifests` — a
+        // conservative subset of recover's prune) and fall through to the
+        // healthy path on the now-monotone list: safer than the degraded
+        // sweep, because repair removes the stale manifests a new recovery
+        // could wrongly anchor on, and the post-repair watermark sits LOWER
+        // than the degraded horizon, so R2 deletes strictly less. Any repair
+        // delete failure leaves the db in degraded mode (a partially
+        // repaired list may still be regressed). Degraded mode: no trim (the
+        // window rule sorts by (timeline, lsn) and would delete valid
+        // pre-branch ancestors before the stale entries; full repair is then
+        // `tiko_pitr prune`'s job), but sweep chunks against the earliest
+        // manifest of EACH timeline: pins are non-decreasing along one
+        // timeline, so the merged per-timeline earliests give exact per-tag
+        // minima, and the live timeline re-pins inherited low versions that
+        // a stale single-earliest watermark would let R1 delete. The R2
+        // horizon is the earliest manifest overall (the min of the set).
+        if is_regressed(&ckpts) {
+            let stale = stale_manifests(&ckpts);
+            let mut repaired = cfg.auto_repair;
+            // Manifests gone from storage (deleted by us or already absent) —
+            // removed from the list either way so the sweep never reads them.
+            let mut deleted: HashSet<Checkpoint> = HashSet::new();
+            // Manifests actually deleted by this pass (`is_not_found` ones
+            // were removed by someone else and don't count as repaired).
+            let mut removed = 0u64;
+            if cfg.auto_repair {
+                for ckpt in &stale {
+                    if cfg.dry_run {
+                        deleted.insert(*ckpt);
+                        removed += 1;
+                        continue;
+                    }
+                    match storage.delete(&ns.base_manifest(ckpt)) {
+                        Ok(()) => {
+                            deleted.insert(*ckpt);
+                            removed += 1;
+                        }
+                        Err(e) if e.is_not_found() => {
+                            deleted.insert(*ckpt);
+                        }
+                        Err(e) => {
+                            report.warnings.push(format!(
+                                "db {db_id}: failed to auto-repair manifest {ckpt}: {e}"
+                            ));
+                            repaired = false;
+                        }
+                    }
+                }
             }
-            decode_sets.insert(db_id, earliest_per_tl.into_values().collect());
-            dbs.insert(db_id, db);
-            continue;
+            report.degraded_dbs.push(DegradedDb {
+                db_id,
+                reason: DEGRADED_REASON_LSN_REGRESSION,
+                repaired,
+            });
+            if repaired {
+                db.manifests_repaired = removed;
+                report.manifests_repaired += db.manifests_repaired;
+                ckpts.retain(|c| !deleted.contains(c));
+            } else {
+                // Drop the deletes that actually succeeded (or were already
+                // gone) so the degraded sweep only reads manifests that
+                // physically remain on storage.
+                ckpts.retain(|c| !deleted.contains(c));
+                db.mode = GcDbMode::Degraded;
+                if let Some(wm) = ckpts.first() {
+                    db.watermark = Some(*wm);
+                    watermarks.insert(db_id, *wm);
+                }
+                let mut earliest_per_tl: BTreeMap<TimelineId, Checkpoint> = BTreeMap::new();
+                for c in &ckpts {
+                    earliest_per_tl.entry(c.timeline_id).or_insert(*c);
+                }
+                decode_sets.insert(db_id, earliest_per_tl.into_values().collect());
+                dbs.insert(db_id, db);
+                continue;
+            }
         }
 
         // Trim oldest-first down to window+1. On a delete failure, stop and
@@ -285,8 +405,7 @@ pub fn run_gc(storage: &dyn ObjectStorage, cfg: &GcConfig) -> Result<GcReport> {
         let mut foreign = HashSet::new();
         for wm in manifest_ckpts {
             let bytes = storage.get(&ns.base_manifest(wm))?;
-            let manifest =
-                Manifest::from_bytes(&bytes, &tmp.path().join(format!("{db_id}-{wm}")))?;
+            let manifest = Manifest::from_bytes(&bytes, &tmp.path().join(format!("{db_id}-{wm}")))?;
             for (tag, cref) in manifest.read_all_entries()? {
                 let version = Checkpoint::new(TimelineId::new(cref.timeline_id), cref.lsn);
                 min_versions
@@ -308,23 +427,14 @@ pub fn run_gc(storage: &dyn ObjectStorage, cfg: &GcConfig) -> Result<GcReport> {
         }
         report.chunks_scanned += 1;
         let Some(parts) = parse_chunk_key(key) else {
-            report.warnings.push(format!("unparseable chunk key kept: {key}"));
+            report
+                .warnings
+                .push(format!("unparseable chunk key kept: {key}"));
             report.chunks_kept += 1;
             continue;
         };
         if let Some(db) = dbs.get_mut(&parts.db_id) {
             db.chunks_scanned += 1;
-        }
-
-        // Regressed (post-PITR) namespaces are never swept: other dbs'
-        // watermarks may pin higher versions for chunks they own, so neither
-        // R1 nor R2 can be trusted for them.
-        if regressed.contains(&parts.db_id) {
-            report.chunks_kept += 1;
-            if let Some(db) = dbs.get_mut(&parts.db_id) {
-                db.chunks_kept += 1;
-            }
-            continue;
         }
 
         let version = Checkpoint::new(parts.timeline_id, parts.lsn);
@@ -424,10 +534,7 @@ mod tests {
     fn fixture() -> Fixture {
         let dir = TempDir::new().unwrap();
         let storage = Storage::new(dir.path());
-        Fixture {
-            _dir: dir,
-            storage,
-        }
+        Fixture { _dir: dir, storage }
     }
 
     fn put_manifest(f: &Fixture, db: u64, at: Checkpoint, entries: &[(ChunkTag, ChunkRef)]) {
@@ -457,6 +564,14 @@ mod tests {
             org_id: ORG,
             window,
             dry_run,
+            auto_repair: false,
+        }
+    }
+
+    fn cfg_repair(window: u64, dry_run: bool) -> GcConfig {
+        GcConfig {
+            auto_repair: true,
+            ..cfg(window, dry_run)
         }
     }
 
@@ -629,33 +744,41 @@ mod tests {
     }
 
     #[test]
-    fn post_pitr_lsn_regression_skips_db() {
+    fn post_pitr_regression_runs_degraded_sweep() {
         let f = fixture();
         let t = tag(100, 0);
-        // Unfinished post-PITR prune: stale old-timeline manifests at high
-        // LSNs survive next to live new-timeline manifests at low LSNs.
-        // Sorted by (timeline, lsn), the earliest is stale — a poisoned
-        // watermark would delete the live new-timeline chunks below via
-        // R1 and R2.
+        let u = tag(200, 0);
+        // Interrupted post-PITR prune: stale old-timeline manifests at high
+        // LSNs survive next to live new-timeline manifests at low LSNs. The
+        // db runs degraded: no trim, sweep against the per-timeline earliests
+        // (1,800) and (2,100) — map min for t = min((1,700), (2,50)) =
+        // (1,700), R2 horizon = earliest manifest overall = (1,800).
         put_manifest(&f, 5, ckpt_tl(1, 800), &[(t, cref_tl(5, 1, 700))]);
         put_manifest(&f, 5, ckpt_tl(1, 900), &[(t, cref_tl(5, 1, 800))]);
         put_manifest(&f, 5, ckpt_tl(2, 100), &[(t, cref_tl(5, 2, 50))]);
         put_manifest(&f, 5, ckpt_tl(2, 200), &[(t, cref_tl(5, 2, 90))]);
-        put_chunk(&f, 5, &t, &ckpt_tl(2, 50)); // live, pinned by the tl-2 watermark
-        put_chunk(&f, 5, &t, &ckpt_tl(2, 90));
-        put_chunk(&f, 5, &t, &ckpt_tl(2, 150)); // live in-flight
-        put_chunk(&f, 5, &t, &ckpt_tl(1, 700)); // stale old-timeline garbage
+        put_chunk(&f, 5, &t, &ckpt_tl(2, 50)); // live, pinned by the tl-2 earliest
+        put_chunk(&f, 5, &t, &ckpt_tl(2, 90)); // above merged min → kept
+        put_chunk(&f, 5, &t, &ckpt_tl(2, 150)); // live in-flight (> horizon) → kept
+        put_chunk(&f, 5, &t, &ckpt_tl(1, 700)); // pinned only by a stale manifest → kept
+        put_chunk(&f, 5, &t, &ckpt_tl(1, 600)); // abandoned-future garbage → R1 delete
+        put_chunk(&f, 5, &u, &ckpt_tl(1, 750)); // unreferenced ≤ horizon → R2 delete
+        put_chunk(&f, 5, &u, &ckpt_tl(2, 150)); // unreferenced but > horizon → kept
 
-        // window 1 would trim 2 of 4 manifests if the db weren't skipped.
+        // window 1 would trim 2 of 4 manifests if the db weren't degraded.
         let report = run_gc(&f.storage, &cfg(1, false)).unwrap();
 
-        assert_eq!(report.skipped_dbs.len(), 1);
-        assert_eq!(report.skipped_dbs[0].db_id, 5);
-        assert!(report.skipped_dbs[0].reason.contains("post-PITR"));
+        assert_eq!(report.degraded_dbs.len(), 1);
+        assert_eq!(report.degraded_dbs[0].db_id, 5);
+        assert!(report.degraded_dbs[0].reason.contains("post-PITR"));
         assert_eq!(report.manifests_trimmed, 0);
-        assert_eq!(report.chunks_deleted, 0);
-        assert_eq!(report.chunks_kept, 4);
-        assert_eq!(db_report(&report, 5).watermark, None);
+        let db = db_report(&report, 5);
+        assert_eq!(db.mode, GcDbMode::Degraded);
+        assert_eq!(db.watermark, Some(ckpt_tl(1, 800)));
+        assert_eq!(db.chunks_deleted, 2);
+        assert_eq!(db.chunks_kept, 5);
+        assert!(!chunk_exists(&f, 5, &t, &ckpt_tl(1, 600)));
+        assert!(!chunk_exists(&f, 5, &u, &ckpt_tl(1, 750)));
         for c in [
             ckpt_tl(2, 50),
             ckpt_tl(2, 90),
@@ -664,6 +787,7 @@ mod tests {
         ] {
             assert!(chunk_exists(&f, 5, &t, &c));
         }
+        assert!(chunk_exists(&f, 5, &u, &ckpt_tl(2, 150)));
         for c in [
             ckpt_tl(1, 800),
             ckpt_tl(1, 900),
@@ -672,6 +796,234 @@ mod tests {
         ] {
             assert!(manifest_exists(&f, 5, c));
         }
+    }
+
+    /// Delete failures can be injected per key (auto-repair fallback test).
+    struct FlakyStorage<'a> {
+        inner: &'a Storage,
+        fail_deletes: HashSet<String>,
+    }
+
+    impl ObjectStorage for FlakyStorage<'_> {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            if self.fail_deletes.contains(key) {
+                return Err(Error::other(format!("injected delete failure: {key}")));
+            }
+            self.inner.delete(key)
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list_prefix(prefix)
+        }
+    }
+
+    /// Deletes succeed physically but report NotFound (as if a concurrent
+    /// deleter got there first).
+    struct VanishStorage<'a> {
+        inner: &'a Storage,
+        vanish_deletes: HashSet<String>,
+    }
+
+    impl ObjectStorage for VanishStorage<'_> {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            if self.vanish_deletes.contains(key) {
+                let _ = self.inner.delete(key);
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("vanished: {key}"),
+                )));
+            }
+            self.inner.delete(key)
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list_prefix(prefix)
+        }
+    }
+
+    fn regressed_fixture(f: &Fixture) -> (ChunkTag, ChunkTag) {
+        let t = tag(100, 0);
+        let u = tag(200, 0);
+        put_manifest(f, 5, ckpt_tl(1, 800), &[(t, cref_tl(5, 1, 700))]);
+        put_manifest(f, 5, ckpt_tl(1, 900), &[(t, cref_tl(5, 1, 800))]);
+        put_manifest(f, 5, ckpt_tl(2, 100), &[(t, cref_tl(5, 2, 50))]);
+        put_manifest(f, 5, ckpt_tl(2, 200), &[(t, cref_tl(5, 2, 90))]);
+        put_chunk(f, 5, &t, &ckpt_tl(2, 50));
+        put_chunk(f, 5, &t, &ckpt_tl(2, 90));
+        put_chunk(f, 5, &t, &ckpt_tl(2, 150));
+        put_chunk(f, 5, &t, &ckpt_tl(1, 700));
+        put_chunk(f, 5, &t, &ckpt_tl(1, 600));
+        put_chunk(f, 5, &u, &ckpt_tl(1, 750));
+        put_chunk(f, 5, &u, &ckpt_tl(2, 150));
+        (t, u)
+    }
+
+    #[test]
+    fn auto_repair_restores_health_and_sweeps_normally() {
+        let f = fixture();
+        let (t, u) = regressed_fixture(&f);
+
+        // Repair deletes the stale (1,800)/(1,900), leaving monotone
+        // (2,100)/(2,200): healthy path, watermark (2,100) pins t@(2,50).
+        // The abandoned-future chunks the stale manifests pinned become
+        // collectable: t@(1,700)/t@(1,600) fall below the map min, u@(1,750)
+        // is unreferenced at/below the watermark.
+        let report = run_gc(&f.storage, &cfg_repair(1, false)).unwrap();
+
+        assert_eq!(report.degraded_dbs.len(), 1);
+        assert!(report.degraded_dbs[0].repaired);
+        assert_eq!(report.manifests_repaired, 2);
+        assert!(!manifest_exists(&f, 5, ckpt_tl(1, 800)));
+        assert!(!manifest_exists(&f, 5, ckpt_tl(1, 900)));
+        assert!(manifest_exists(&f, 5, ckpt_tl(2, 100)));
+        assert!(manifest_exists(&f, 5, ckpt_tl(2, 200)));
+        assert_eq!(report.manifests_trimmed, 0); // 2 left, window 1 keeps 2
+        let db = db_report(&report, 5);
+        assert_eq!(db.mode, GcDbMode::Healthy);
+        assert_eq!(db.watermark, Some(ckpt_tl(2, 100)));
+        assert_eq!(db.manifests_repaired, 2);
+        assert_eq!(db.chunks_deleted, 3);
+        assert_eq!(db.chunks_kept, 4);
+        assert!(!chunk_exists(&f, 5, &t, &ckpt_tl(1, 700)));
+        assert!(!chunk_exists(&f, 5, &t, &ckpt_tl(1, 600)));
+        assert!(!chunk_exists(&f, 5, &u, &ckpt_tl(1, 750)));
+        for c in [ckpt_tl(2, 50), ckpt_tl(2, 90), ckpt_tl(2, 150)] {
+            assert!(chunk_exists(&f, 5, &t, &c));
+        }
+        assert!(chunk_exists(&f, 5, &u, &ckpt_tl(2, 150)));
+    }
+
+    #[test]
+    fn auto_repair_dry_run_simulates_without_deleting() {
+        let f = fixture();
+        let (t, u) = regressed_fixture(&f);
+
+        let report = run_gc(&f.storage, &cfg_repair(1, true)).unwrap();
+
+        assert!(report.degraded_dbs[0].repaired);
+        assert_eq!(report.manifests_repaired, 2);
+        assert_eq!(report.chunks_deleted, 3);
+        // ...but nothing was actually deleted.
+        for c in [
+            ckpt_tl(1, 800),
+            ckpt_tl(1, 900),
+            ckpt_tl(2, 100),
+            ckpt_tl(2, 200),
+        ] {
+            assert!(manifest_exists(&f, 5, c));
+        }
+        assert!(chunk_exists(&f, 5, &t, &ckpt_tl(1, 600)));
+        assert!(chunk_exists(&f, 5, &u, &ckpt_tl(1, 750)));
+    }
+
+    #[test]
+    fn auto_repair_delete_failure_falls_back_to_degraded() {
+        let f = fixture();
+        let (t, u) = regressed_fixture(&f);
+        let ns = DbNamespace::new(ORG, 5);
+        let flaky = FlakyStorage {
+            inner: &f.storage,
+            fail_deletes: [
+                ns.base_manifest(&ckpt_tl(1, 800)),
+                ns.base_manifest(&ckpt_tl(1, 900)),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        let report = run_gc(&flaky, &cfg_repair(1, false)).unwrap();
+
+        // A partially repaired list may still be regressed: degraded sweep,
+        // stale manifests kept, warnings recorded.
+        assert!(!report.degraded_dbs[0].repaired);
+        assert_eq!(report.manifests_repaired, 0);
+        assert_eq!(report.warnings.len(), 2);
+        let db = db_report(&report, 5);
+        assert_eq!(db.mode, GcDbMode::Degraded);
+        assert_eq!(db.watermark, Some(ckpt_tl(1, 800)));
+        assert_eq!(db.chunks_deleted, 2);
+        assert!(manifest_exists(&f, 5, ckpt_tl(1, 800)));
+        assert!(manifest_exists(&f, 5, ckpt_tl(1, 900)));
+        assert!(!chunk_exists(&f, 5, &t, &ckpt_tl(1, 600)));
+        assert!(!chunk_exists(&f, 5, &u, &ckpt_tl(1, 750)));
+        assert!(chunk_exists(&f, 5, &t, &ckpt_tl(1, 700)));
+    }
+
+    #[test]
+    fn auto_repair_partial_failure_sweeps_remaining_manifests() {
+        let f = fixture();
+        let (t, u) = regressed_fixture(&f);
+        let ns = DbNamespace::new(ORG, 5);
+        // Only the (1,900) delete fails; (1,800) is really gone. The degraded
+        // sweep must read only what remains: watermark (1,900), per-timeline
+        // earliests (1,900)/(2,100) — map min for t = (1,800), R2 horizon
+        // (1,900). Without removing the succeeded delete from the list, the
+        // decode of the deleted (1,800) would abort the run with NotFound.
+        let flaky = FlakyStorage {
+            inner: &f.storage,
+            fail_deletes: [ns.base_manifest(&ckpt_tl(1, 900))].into_iter().collect(),
+        };
+
+        let report = run_gc(&flaky, &cfg_repair(1, false)).unwrap();
+
+        assert!(!report.degraded_dbs[0].repaired);
+        assert_eq!(report.manifests_repaired, 0);
+        assert_eq!(report.warnings.len(), 1);
+        let db = db_report(&report, 5);
+        assert_eq!(db.mode, GcDbMode::Degraded);
+        assert_eq!(db.watermark, Some(ckpt_tl(1, 900)));
+        assert_eq!(db.chunks_deleted, 3);
+        assert_eq!(db.chunks_kept, 4);
+        assert!(!manifest_exists(&f, 5, ckpt_tl(1, 800)));
+        assert!(manifest_exists(&f, 5, ckpt_tl(1, 900)));
+        assert!(!chunk_exists(&f, 5, &t, &ckpt_tl(1, 600)));
+        assert!(!chunk_exists(&f, 5, &t, &ckpt_tl(1, 700)));
+        assert!(!chunk_exists(&f, 5, &u, &ckpt_tl(1, 750)));
+        for c in [ckpt_tl(2, 50), ckpt_tl(2, 90), ckpt_tl(2, 150)] {
+            assert!(chunk_exists(&f, 5, &t, &c));
+        }
+        assert!(chunk_exists(&f, 5, &u, &ckpt_tl(2, 150)));
+    }
+
+    #[test]
+    fn auto_repair_not_found_delete_counts_as_gone_not_repaired() {
+        let f = fixture();
+        let (t, _u) = regressed_fixture(&f);
+        let ns = DbNamespace::new(ORG, 5);
+        let vanish = VanishStorage {
+            inner: &f.storage,
+            vanish_deletes: [
+                ns.base_manifest(&ckpt_tl(1, 800)),
+                ns.base_manifest(&ckpt_tl(1, 900)),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        let report = run_gc(&vanish, &cfg_repair(1, false)).unwrap();
+
+        // The manifests are physically gone, so the healthy path runs — but
+        // is_not_found deletes were removed by someone else and don't count
+        // as repaired.
+        assert!(report.degraded_dbs[0].repaired);
+        assert_eq!(report.manifests_repaired, 0);
+        assert!(!manifest_exists(&f, 5, ckpt_tl(1, 800)));
+        assert!(!manifest_exists(&f, 5, ckpt_tl(1, 900)));
+        let db = db_report(&report, 5);
+        assert_eq!(db.mode, GcDbMode::Healthy);
+        assert_eq!(db.watermark, Some(ckpt_tl(2, 100)));
+        assert_eq!(db.chunks_deleted, 3);
+        assert!(chunk_exists(&f, 5, &t, &ckpt_tl(2, 50)));
     }
 
     #[test]
@@ -694,7 +1046,7 @@ mod tests {
         // window 1 → keep (1,500) and (2,600); watermark (1,500) pins t@450.
         let report = run_gc(&f.storage, &cfg(1, false)).unwrap();
 
-        assert!(report.skipped_dbs.is_empty());
+        assert!(report.degraded_dbs.is_empty());
         assert_eq!(report.manifests_trimmed, 1);
         assert!(!manifest_exists(&f, 5, ckpt_tl(1, 300)));
         assert_eq!(db_report(&report, 5).watermark, Some(ckpt_tl(1, 500)));
@@ -718,7 +1070,7 @@ mod tests {
         // (150 < 450) would delete it. Such a key can't arise from this db's
         // own writes (its tl-2 LSNs start above 500), but the sweep compares
         // keys as found, and post-PITR relfilenode reuse makes cross-timeline
-        // tag collisions realistic once the regression guard is lifted.
+        // tag collisions realistic under the degraded sweep.
         put_manifest(&f, 5, ckpt_tl(1, 500), &[(t, cref_tl(5, 1, 450))]);
         put_manifest(&f, 5, ckpt_tl(2, 600), &[(t, cref_tl(5, 1, 450))]);
         put_chunk(&f, 5, &t, &ckpt_tl(2, 150));
@@ -749,7 +1101,7 @@ mod tests {
 
         let report = run_gc(&f.storage, &cfg(100, false)).unwrap();
 
-        assert_eq!(report.skipped_dbs.len(), 1);
+        assert_eq!(report.degraded_dbs.len(), 1);
         assert!(!chunk_exists(&f, 6, &t, &ckpt_tl(1, 100)));
         assert!(chunk_exists(&f, 6, &t, &ckpt_tl(1, 300)));
         assert!(chunk_exists(&f, 6, &t, &ckpt_tl(1, 450)));
@@ -780,22 +1132,65 @@ mod tests {
         let u = tag(200, 0);
         // db 5 is post-PITR regressed; db 6 is a healthy branch seeded from
         // db 5 before the PITR, so its watermark pins db-5-owned chunk t@800 —
-        // higher than db 5's live version t@50. Without the regressed-owner
-        // skip, R1 would delete db 5's live chunk.
+        // higher than db 5's live version t@50. The merged per-timeline
+        // watermarks keep db 5's sweep from deleting either.
         put_manifest(&f, 5, ckpt_tl(1, 900), &[(t, cref_tl(5, 1, 800))]);
         put_manifest(&f, 5, ckpt_tl(2, 100), &[(t, cref_tl(5, 2, 50))]);
         put_manifest(&f, 6, ckpt(100), &[(t, cref_tl(5, 1, 800))]);
         put_chunk(&f, 5, &t, &ckpt_tl(2, 50)); // live in regressed db 5 → kept
-        put_chunk(&f, 5, &t, &ckpt_tl(1, 800)); // pinned by db 6, but db 5 fully skipped
+        put_chunk(&f, 5, &t, &ckpt_tl(1, 800)); // pinned by db 6 + db 5's stale manifest → kept
         put_chunk(&f, 6, &u, &ckpt(50)); // db 6 is healthy: R2 deletes this
 
         let report = run_gc(&f.storage, &cfg(100, false)).unwrap();
 
-        assert_eq!(report.skipped_dbs.len(), 1);
-        assert_eq!(report.skipped_dbs[0].db_id, 5);
+        assert_eq!(report.degraded_dbs.len(), 1);
+        assert_eq!(report.degraded_dbs[0].db_id, 5);
         assert!(chunk_exists(&f, 5, &t, &ckpt_tl(2, 50)));
         assert!(chunk_exists(&f, 5, &t, &ckpt_tl(1, 800)));
         assert!(!chunk_exists(&f, 6, &u, &ckpt(50)));
         assert_eq!(db_report(&report, 6).chunks_deleted, 1);
+    }
+
+    #[test]
+    fn stale_manifests_empty_when_monotone() {
+        assert!(!is_regressed(&[]));
+        assert!(stale_manifests(&[]).is_empty());
+        let mono = [ckpt(100), ckpt(200), ckpt_tl(2, 300)];
+        assert!(!is_regressed(&mono));
+        assert!(stale_manifests(&mono).is_empty());
+    }
+
+    #[test]
+    fn stale_manifests_marks_old_timeline_above_next_timeline() {
+        let ckpts = [
+            ckpt_tl(1, 100),
+            ckpt_tl(1, 800),
+            ckpt_tl(1, 900),
+            ckpt_tl(2, 350),
+            ckpt_tl(2, 500),
+        ];
+        assert!(is_regressed(&ckpts));
+        assert_eq!(
+            stale_manifests(&ckpts),
+            vec![ckpt_tl(1, 800), ckpt_tl(1, 900)]
+        );
+    }
+
+    #[test]
+    fn stale_manifests_repair_restores_monotonicity() {
+        // Two recoveries, both post-recover prunes interrupted.
+        let ckpts = [
+            ckpt_tl(1, 50),
+            ckpt_tl(1, 800),
+            ckpt_tl(2, 100),
+            ckpt_tl(2, 900),
+            ckpt_tl(3, 150),
+        ];
+        let stale: HashSet<_> = stale_manifests(&ckpts).into_iter().collect();
+        assert_eq!(stale.len(), 2);
+        let kept: Vec<_> = ckpts.into_iter().filter(|c| !stale.contains(c)).collect();
+        assert!(!is_regressed(&kept));
+        // The max (live) timeline's manifests are never marked stale.
+        assert!(kept.contains(&ckpt_tl(3, 150)));
     }
 }

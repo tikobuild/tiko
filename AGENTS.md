@@ -133,11 +133,19 @@ I/O/cache engine. Key modules:
   their owning db's watermark checkpoint (tombstoned forks, crash garbage);
   unparseable keys and zero-manifest dbs are always kept. Post-PITR databases
   whose sorted `bases/` list shows an LSN regression across timelines
-  (recover's post-promotion manifest prune didn't run or finish, leaving
-  stale high-LSN old-timeline manifests next to live new-timeline ones) are
-  skipped entirely for safety: a stale high-LSN watermark would poison the
-  min-map and delete live chunks, so their manifests/chunks are not collected
-  (v2 candidate). This supersedes the old "base manifests are never deleted"
+  (recover's post-promotion manifest prune was interrupted and never
+  re-driven, leaving stale high-LSN old-timeline manifests next to live
+  new-timeline ones) are **auto-repaired** by default: GC deletes the stale
+  manifests itself (`stale_manifests`, a conservative subset of recover's
+  prune) and treats the db as healthy on the now-monotone list. With
+  auto-repair disabled or after a repair delete failure, the db runs in
+  **degraded mode** instead: no manifest trim (the window rule would delete
+  valid pre-branch ancestors first), but chunks are swept against the
+  earliest manifest of EACH timeline — pins are non-decreasing along one
+  timeline, so the merged per-timeline minima are exact and the live
+  timeline re-pins inherited low versions (a stale single-earliest
+  watermark would let R1 delete them). `tiko_pitr prune` is the manual
+  repair path. This supersedes the old "base manifests are never deleted"
   posture — they are now trimmed to the window.
 
 ### `smgr` (crate `smgr`, lib `tikosmgr`) — storage manager interface
@@ -247,9 +255,13 @@ recoverability, and on restart the worker reconciles any cache-dirty state.
 - `tiko_pitr` — `list` (available recovery points), `backup` (runs
   `pg_basebackup`, uploads tarball under the `backup/` key prefix),
   `recover --time|--lsn [--timeline]` (installs the backup's base manifest,
-  deletes timeline segments and abandoned-future base manifests above the
-  recovery target, replays WAL, promotes, leaves the instance stopped),
-  `restart`.
+  deletes timeline segments, replays WAL, promotes, then prunes
+  abandoned-future base manifests above the recovery target — with retry;
+  leaves the instance stopped), `restart`, `prune` (re-drives an interrupted
+  post-recover manifest prune via `core::gc::stale_manifests`, restoring a
+  regressed db to full GC health; idempotent). `recover` exit codes: 0
+  success, 1 failure (PGDATA rolled back), 2 = recovered but prune
+  incomplete (`"prune":"incomplete"` in the JSON; run `prune` to finish).
 - `tiko_branch` — `backup` (runs `pg_basebackup -X stream` against the running
   parent, forming a base manifest at that LSN via `CHECKPOINT_CAUSE_BASEBACKUP`,
   packs into `tar.zst`), `restore` (unpacks into a fresh branch PGDATA and seeds
@@ -269,13 +281,12 @@ recoverability, and on restart the worker reconciles any cache-dirty state.
   sweep applies watermark rules R1 (below the min version any db's watermark
   pins — versions are full `(timeline, lsn)` checkpoints, not bare LSNs) and
   R2 (unreferenced at/below the owning db's watermark). Databases
-  showing an LSN regression across timelines in `bases/` (post-PITR) are
-  skipped entirely (no trim/sweep of their namespace) but still pin the
-  foreign chunks they reference; skips are reported. `tiko_pitr recover`
-  prunes abandoned-future manifests (> recovery target) after a successful
-  promotion, but that prune is best-effort — `tiko_pitr` can be killed
-  between promotion and prune, and per-object delete failures are
-  warning-only — so the GC skip is the safety net for an incomplete prune. Never touches WAL
+  showing an LSN regression across timelines in `bases/` (an interrupted
+  post-PITR manifest prune) are auto-repaired by default — GC deletes the
+  stale manifests itself, then treats the db as healthy; `--no-auto-repair`
+  or a repair delete failure falls back to degraded mode (no manifest trim,
+  chunks swept against per-timeline watermarks). Regressions and repairs
+  are reported. Never touches WAL
   or `backup/` tarballs.
 - `pitr.rs` — recovery-config helpers (`postgresql.auto.conf` recovery block),
   crash-safe PGDATA snapshot/restore excluding the bulk `tiko/` dir.

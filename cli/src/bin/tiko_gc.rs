@@ -3,7 +3,8 @@
 //! Dry-run by default: computes and prints the full report but performs no
 //! deletions. Pass `--execute` to actually delete. See `core::gc` for the
 //! algorithm (watermark rules R1/R2, window+1 manifest retention with a
-//! hidden watermark manifest).
+//! hidden watermark manifest, auto-repair of post-PITR regressed manifest
+//! lists — `--no-auto-repair` to disable).
 //!
 //! Storage is located via `TIKO_STORAGE_ROOT` (default `$PGDATA/tiko`); the
 //! org comes from `--org` or `TIKO_ORG_ID`. Unlike `tiko_pitr`, this tool
@@ -40,6 +41,11 @@ struct Args {
     /// Actually delete objects. Default is a dry run: report only.
     #[arg(long)]
     execute: bool,
+    /// Disable auto-repair: post-PITR regressed dbs run in degraded sweep
+    /// mode instead of having their stale manifests deleted up front
+    /// (`tiko_pitr prune` is the manual repair path).
+    #[arg(long)]
+    no_auto_repair: bool,
     /// Emit the report as a single JSON object instead of text.
     #[arg(long)]
     json: bool,
@@ -61,6 +67,7 @@ fn run(args: &Args) -> Result<()> {
             org_id,
             window,
             dry_run: !args.execute,
+            auto_repair: !args.no_auto_repair,
         },
     )?;
 
@@ -75,7 +82,11 @@ fn run(args: &Args) -> Result<()> {
 }
 
 fn print_human(report: &GcReport) {
-    let trimmed = if report.dry_run { "would trim" } else { "trimmed" };
+    let trimmed = if report.dry_run {
+        "would trim"
+    } else {
+        "trimmed"
+    };
     let deleted = if report.dry_run {
         "would delete"
     } else {
@@ -95,8 +106,17 @@ fn print_human(report: &GcReport) {
             "execute"
         }
     );
-    for s in &report.skipped_dbs {
-        println!("skipped:    db {} — {}", s.db_id, s.reason);
+    for d in &report.degraded_dbs {
+        let repair = if d.repaired {
+            if report.dry_run {
+                " (would auto-repair)"
+            } else {
+                " (auto-repaired)"
+            }
+        } else {
+            ""
+        };
+        println!("degraded:   db {} — {}{repair}", d.db_id, d.reason);
     }
 
     for db in &report.dbs {
@@ -104,10 +124,17 @@ fn print_human(report: &GcReport) {
         println!("db {}", db.db_id);
         match db.watermark {
             Some(wm) => println!("  watermark:  {wm}"),
-            None => match report.skipped_dbs.iter().find(|s| s.db_id == db.db_id) {
-                Some(s) => println!("  skipped:    {}", s.reason),
-                None => println!("  watermark:  none (no manifests — skipped)"),
-            },
+            None => println!("  watermark:  none (no manifests — skipped)"),
+        }
+        if let Some(d) = report.degraded_dbs.iter().find(|d| d.db_id == db.db_id) {
+            if d.repaired {
+                println!(
+                    "  mode:       auto-repaired ({} stale manifest(s) deleted)",
+                    db.manifests_repaired
+                );
+            } else {
+                println!("  mode:       degraded — {}", d.reason);
+            }
         }
         if !db.references.is_empty() {
             println!("  references: {:?}", db.references);
@@ -122,9 +149,19 @@ fn print_human(report: &GcReport) {
         );
     }
 
+    let repaired_seg = if report.manifests_repaired > 0 {
+        let verb = if report.dry_run {
+            "would be auto-repaired"
+        } else {
+            "auto-repaired"
+        };
+        format!(", {} stale manifest(s) {verb}", report.manifests_repaired)
+    } else {
+        String::new()
+    };
     println!();
     println!(
-        "total:      {} manifest(s) {}, {} chunk(s) scanned, {} {}, {} kept",
+        "total:      {} manifest(s) {}, {} chunk(s) scanned, {} {}, {} kept{repaired_seg}",
         report.manifests_trimmed,
         trimmed,
         report.chunks_scanned,

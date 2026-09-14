@@ -15,12 +15,22 @@
 //!     PGDATA + the prior base manifest are restored and the instance is left
 //!     stopped.
 //!   * `restart` — start the database that a successful `recover` left stopped.
+//!   * `prune` — repair an interrupted post-recover manifest prune: delete the
+//!     abandoned-future base manifests that regress the db's `bases/` list and
+//!     force `tiko_gc` into degraded mode. Idempotent; a no-op when the db is
+//!     not regressed.
 //!
 //! **Output model:** every subcommand emits a single JSON object on stdout
 //! (pretty-printed) so HTTP consumers (tikoguest's `/pitr/*` routes) can parse
 //! the result directly instead of screen-scraping. Human-readable progress and
 //! diagnostics go to stderr. On any failure the stdout object is
 //! `{"error":{"message":"..."}}` and the process exits non-zero.
+//!
+//! **Exit codes:** 0 = success; 1 = failure (a failed `recover` rolls PGDATA
+//! back to the pre-recovery snapshot); 2 = `recover` only: the database
+//! recovered and promoted but the abandoned-future manifest prune did not
+//! complete — the JSON still reports `"status":"recovered"` with
+//! `"prune":"incomplete"`, and `tiko_pitr prune` finishes the repair.
 //!
 //! Storage is configured from the environment exactly as `tiko_restore`
 //! expects (`Store::init()`): `TIKO_STORAGE_ROOT`/`TIKO_LOCAL_PATH`/`PGDATA`,
@@ -68,6 +78,10 @@ enum Cmd {
     Recover(RecoverArgs),
     /// Start the database left stopped by a successful `recover`.
     Restart(RestartArgs),
+    /// Repair an interrupted post-recover manifest prune: delete the
+    /// abandoned-future base manifests that regress the db's `bases/` list
+    /// and force `tiko_gc` into degraded mode. Idempotent.
+    Prune,
 }
 
 #[derive(Args)]
@@ -243,6 +257,13 @@ struct RecoverOutput {
     timeline: String,
     /// Checkpoint LSN of the base backup recovered from.
     base_checkpoint_lsn: String,
+    /// Set only when the db recovered but the abandoned-future manifest
+    /// prune did not complete (exit code 2): `"incomplete"`, with
+    /// `prune_error` carrying the reason. `tiko_pitr prune` finishes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prune: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prune_error: Option<String>,
 }
 
 /// `restart` response: the database was started.
@@ -250,6 +271,15 @@ struct RecoverOutput {
 struct RestartOutput {
     /// Always `"started"` (only emitted on success).
     status: String,
+}
+
+/// `prune` response: abandoned-future manifests deleted (0 when the db's
+/// `bases/` list was already monotone).
+#[derive(Serialize)]
+struct PruneOutput {
+    /// Always `"pruned"` (only emitted on success).
+    status: String,
+    pruned: u64,
 }
 
 /// Pretty-print a DTO as JSON on stdout.
@@ -465,13 +495,57 @@ fn run_recover(store: &Store, args: &RecoverArgs) -> Result<()> {
                 "tiko_pitr: recovery to {target_label} complete; database promoted and stopped \
                  (run `tiko_pitr restart` to start it)"
             );
+
+            // Prune the abandoned future's base manifests, mirroring the
+            // segment deletion in recover_inner: nothing past the recovery
+            // target is part of the new history, so those manifests are dead
+            // weight that would regress the sorted `bases/` list (stale
+            // high-LSN old-timeline entries ahead of live low-LSN new-timeline
+            // ones) and force tiko_gc into degraded mode. Done only after a
+            // successful promotion: a failed recovery leaves storage
+            // untouched. Boundary: the exact target for --lsn; the backup
+            // checkpoint for --time (the replayed endpoint LSN is unknown up
+            // front — pruning a little deeper is safe, the kept list stays
+            // monotone). Manifests created post-promotion are on the new
+            // timeline and always sort above the boundary, so they are never
+            // pruned.
+            let prune_after = match &target {
+                pitr::RecoveryTarget::Lsn(lsn) => Checkpoint::new(timeline, *lsn),
+                pitr::RecoveryTarget::Time(_) => base_ckpt,
+            };
+            let (prune, prune_error) = match prune_with_retry(store, prune_after) {
+                Ok(pruned) => {
+                    if pruned > 0 {
+                        eprintln!("tiko_pitr: pruned {pruned} abandoned-future base manifest(s)");
+                    }
+                    (None, None)
+                }
+                // The db IS recovered — never roll back over storage hygiene.
+                // Exit 2 marks "recovered, prune incomplete" so automation
+                // neither treats this as plain success nor retries the
+                // recovery; `tiko_pitr prune` completes the repair.
+                Err(e) => {
+                    eprintln!(
+                        "tiko_pitr: manifest prune failed after retries: {e}; the database is \
+                         recovered and usable, but run `tiko_pitr prune` before the next GC"
+                    );
+                    (Some("incomplete".to_string()), Some(e.to_string()))
+                }
+            };
+            let incomplete = prune.is_some();
             print_json(&RecoverOutput {
                 status: "recovered".to_string(),
                 target_kind: target_kind.to_string(),
                 target_value: target_value.clone(),
                 timeline: timeline.to_hex(),
                 base_checkpoint_lsn: base_ckpt.lsn.to_pg_string(),
-            })
+                prune,
+                prune_error,
+            })?;
+            if incomplete {
+                exit(2);
+            }
+            Ok(())
         }
         Err(e) => {
             eprintln!("tiko_pitr: recovery failed: {e}");
@@ -529,6 +603,44 @@ fn run_restart(args: &RestartArgs) -> Result<()> {
     print_json(&RestartOutput {
         status: "started".to_string(),
     })
+}
+
+/// Re-drive an interrupted post-recover manifest prune: delete the
+/// abandoned-future base manifests that regress the db's `bases/` list and
+/// force `tiko_gc` into degraded mode (see
+/// `Store::prune_regressed_base_manifests`). Idempotent.
+fn run_prune(store: &Store) -> Result<()> {
+    let pruned = store.prune_regressed_base_manifests()?;
+    if pruned > 0 {
+        eprintln!(
+            "tiko_pitr: pruned {pruned} abandoned-future base manifest(s); db is fully \
+             GC-able again"
+        );
+    } else {
+        eprintln!("tiko_pitr: no abandoned-future base manifests; nothing to do");
+    }
+    print_json(&PruneOutput {
+        status: "pruned".to_string(),
+        pruned,
+    })
+}
+
+/// Prune abandoned-future manifests after a successful recovery, with retry:
+/// a transient storage error must not strand the db in the regressed state
+/// that forces `tiko_gc` into degraded mode.
+fn prune_with_retry(store: &Store, prune_after: Checkpoint) -> Result<u64> {
+    let mut attempt = 0u64;
+    loop {
+        attempt += 1;
+        match store.delete_base_manifests_after(prune_after) {
+            Ok(pruned) => return Ok(pruned),
+            Err(e) if attempt < 3 => {
+                eprintln!("tiko_pitr: manifest prune attempt {attempt} failed: {e}; retrying");
+                std::thread::sleep(std::time::Duration::from_secs(attempt));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Wipe PGDATA (keeping `tiko/`), extract the base backup tarball, install the
@@ -616,26 +728,8 @@ fn recover_inner(
     // leaving a running primary the caller may not be ready to serve).
     cli::pgops::stop_pg(pg_ctl, pgdata)?;
 
-    // Prune the abandoned future's base manifests, mirroring the segment
-    // deletion above: nothing past the recovery target is part of the new
-    // history, so those manifests are dead weight that would regress the
-    // sorted `bases/` list (stale high-LSN old-timeline entries ahead of live
-    // low-LSN new-timeline ones) and force tiko_gc to skip this db. Done only
-    // after a successful promotion: a failed recovery then leaves storage
-    // untouched, and mid-recovery the regressed list is protected by
-    // tiko_gc's regression guard. Boundary: the exact target for --lsn; the
-    // backup checkpoint for --time (the replayed endpoint LSN is unknown up
-    // front — pruning a little deeper is safe, the kept list stays monotone).
-    // Manifests created post-promotion are on the new timeline and always
-    // sort above the boundary, so they are never pruned.
-    let prune_after = match target {
-        pitr::RecoveryTarget::Lsn(lsn) => Checkpoint::new(timeline, *lsn),
-        pitr::RecoveryTarget::Time(_) => base_ckpt,
-    };
-    let pruned = store.delete_base_manifests_after(prune_after)?;
-    if pruned > 0 {
-        eprintln!("tiko_pitr: pruned {pruned} abandoned-future base manifest(s)");
-    }
+    // The abandoned-future manifest prune happens in `run_recover` after this
+    // returns: it must not roll back a successful recovery when it fails.
     Ok(())
 }
 
@@ -665,8 +759,9 @@ fn main() {
             // PGDATA; it doesn't touch Tiko storage, so don't require
             // `Store::init()` (or the TIKO_* env) to succeed for it.
             Cmd::Restart(args) => run_restart(args)?,
-            // `list` and `backup` only touch shared storage (backup/ objects),
-            // never the live per-DB local manifest cache. But `Store::init()`
+            // `list`, `backup` and `prune` only touch shared storage (backup/
+            // and bases/ objects), never the live per-DB local manifest
+            // cache. But `Store::init()`
             // eagerly opens/creates `$TIKO_LOCAL_PATH/base_manifest.tikm` — the
             // SAME path the running postgres uses. When this CLI runs as a
             // standalone process (e.g. tikoguest's periodic backup_loop),
@@ -675,7 +770,7 @@ fn main() {
             // local cache to a throwaway temp dir so the live path is untouched.
             // (`recover` intentionally keeps the real path: it installs the base
             // manifest there.)
-            Cmd::List | Cmd::Backup(_) => {
+            Cmd::List | Cmd::Backup(_) | Cmd::Prune => {
                 let local_temp = tempfile::tempdir().map_err(|e| {
                     Error::other(format!("tiko_pitr: failed to create temp dir: {e}"))
                 })?;
@@ -687,6 +782,7 @@ fn main() {
                 let res = match &cli.command {
                     Cmd::List => run_list(store),
                     Cmd::Backup(args) => run_backup(store, args),
+                    Cmd::Prune => run_prune(store),
                     _ => unreachable!(),
                 };
                 drop(local_temp);

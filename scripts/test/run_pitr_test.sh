@@ -6,7 +6,8 @@
 # Step 7 is a regression test for the compaction fold across the recovery
 # boundary: recovered data must survive folding + active-window eviction.
 # Step 8 verifies recover pruned the abandoned future's base manifests, so the
-# recovered db stays monotone and tiko_gc does not skip it.
+# recovered db stays monotone and tiko_gc does not run it in degraded mode
+# (and that a `tiko_pitr prune` re-drive is a no-op there).
 
 set -e  # Exit on any error
 
@@ -230,8 +231,9 @@ fi
 
 # 8. Post-PITR GC-ability: recover must have pruned the abandoned future's
 #    base manifests (everything above the recovery target on the old
-#    timeline), so the db's manifest list stays monotone and tiko_gc does not
-#    skip it via the post-PITR regression guard.
+#    timeline), so the db's manifest list stays monotone and tiko_gc runs it
+#    healthy, not in degraded mode. A `tiko_pitr prune` re-drive is then a
+#    no-op.
 echo "--- verify abandoned-future manifests pruned + db is GC-able ---"
 STALE=0
 for m in $(ls "${TIKO_STORAGE_ROOT}/s3sim/12/34/bases/00000001/" 2>/dev/null \
@@ -246,8 +248,17 @@ if [ "${STALE}" != "0" ]; then
   exit 1
 fi
 "${TIKO_BIN_DIR}/tiko_gc" --org "${TIKO_ORG_ID}" | tee "${TEST_WORK_DIR}/gc_after_pitr.out"
-if grep -q "^skipped:" "${TEST_WORK_DIR}/gc_after_pitr.out"; then
-  echo "PITR FAILED: tiko_gc skips the recovered db (bases/ regression remains)" >&2
+if grep -q "^degraded:" "${TEST_WORK_DIR}/gc_after_pitr.out"; then
+  echo "PITR FAILED: tiko_gc runs the recovered db degraded (bases/ regression remains)" >&2
+  $PG_BIN_DIR/pg_ctl -D "${TEST_DIR}" -l "${LOG_FILE}" stop -m fast -w 2>/dev/null || true
+  exit 1
+fi
+
+# The prune re-drive is idempotent: on the healthy recovered db it is a no-op.
+echo "--- tiko_pitr prune (no-op on healthy db) ---"
+"${TIKO_BIN_DIR}/tiko_pitr" prune | tee "${TEST_WORK_DIR}/prune.out"
+if ! grep -q '"pruned": 0' "${TEST_WORK_DIR}/prune.out"; then
+  echo "PITR FAILED: tiko_pitr prune on a healthy db did not report pruned=0" >&2
   $PG_BIN_DIR/pg_ctl -D "${TEST_DIR}" -l "${LOG_FILE}" stop -m fast -w 2>/dev/null || true
   exit 1
 fi

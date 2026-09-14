@@ -7,7 +7,7 @@
 #   - --execute trims the parent to window+1 manifests and collects garbage,
 #   - branch-pinned parent chunks survive (COW reads still work post-GC),
 #   - both instances restart healthy and accept writes.
-# Post-PITR regressed-db skipping is covered by core unit tests (cargo test -p core).
+# Post-PITR degraded-mode sweep is covered by core unit tests (cargo test -p core).
 
 set -e  # Exit on any error
 
@@ -152,8 +152,8 @@ echo "--- tiko_gc (dry run) ---"
 if ! grep -q "dry-run (nothing deleted)" "${TEST_WORK_DIR}/gc_dryrun.out"; then
   echo "GC FAILED: dry-run banner missing" >&2; exit 1
 fi
-if grep -q "^skipped:" "${TEST_WORK_DIR}/gc_dryrun.out"; then
-  echo "GC FAILED: healthy parent/branch must not be skipped (post-PITR guard misfire)" >&2
+if grep -q "^degraded:" "${TEST_WORK_DIR}/gc_dryrun.out"; then
+  echo "GC FAILED: healthy parent/branch must not run degraded (post-PITR regression misfire)" >&2
   exit 1
 fi
 if [ "$(count_manifests 34)" != "${MANIFESTS_BEFORE}" ] || [ "$(count_chunks 34)" != "${CHUNKS_BEFORE}" ]; then

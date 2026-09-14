@@ -102,25 +102,53 @@ impl Store {
     /// what [`Self::delete_all_segments`] does for timeline segments. Without
     /// this, stale high-LSN old-timeline manifests survive next to the live
     /// new-timeline ones, the sorted `bases/` list regresses, and `tiko_gc`
-    /// must skip the db entirely (its earliest manifest would be a stale
-    /// watermark). Pruning keeps the list monotone so the db stays GC-able.
-    /// Returns the number of manifests deleted.
+    /// must run the db in degraded mode (its earliest manifest would be a
+    /// stale watermark). Pruning keeps the list monotone so the db stays
+    /// fully GC-able. Returns the number of manifests deleted.
     pub fn delete_base_manifests_after(&self, target: Checkpoint) -> Result<u64> {
+        let stale: Vec<Checkpoint> = self
+            .base_manifest_checkpoints(&self.ns, false)?
+            .into_iter()
+            .filter(|c| *c > target)
+            .collect();
+        self.delete_manifests(&stale)
+    }
+
+    /// Repair a db left regressed by an interrupted post-recover prune:
+    /// delete the old-timeline base manifests whose LSN exceeds the earliest
+    /// manifest of the next timeline ([`crate::gc::stale_manifests`]) — the
+    /// conservative subset of what recover's prune deletes. Stateless and
+    /// idempotent, so it re-drives a prune that never ran or died midway.
+    /// Returns the number of manifests deleted; zero when not regressed.
+    pub fn prune_regressed_base_manifests(&self) -> Result<u64> {
+        let stale = crate::gc::stale_manifests(&self.base_manifest_checkpoints(&self.ns, false)?);
+        self.delete_manifests(&stale)
+    }
+
+    /// Delete the given base manifests, attempting every one even after
+    /// failures; `is_not_found` is tolerated (re-runnable). Any other failure
+    /// is collected and returned as one `Err` — a silently half-completed
+    /// prune IS the regression these prunes exist to remove.
+    fn delete_manifests(&self, ckpts: &[Checkpoint]) -> Result<u64> {
         let mut deleted = 0;
-        for ckpt in self.base_manifest_checkpoints(&self.ns, false)? {
-            if ckpt <= target {
-                continue;
-            }
-            let key = self.ns.base_manifest(&ckpt);
+        let mut failures = Vec::new();
+        for ckpt in ckpts {
+            let key = self.ns.base_manifest(ckpt);
             match self.storage_delete(&key) {
                 Ok(_) => deleted += 1,
                 Err(e) if e.is_not_found() => {}
-                Err(e) => pg_log_warning(format!(
-                    "tiko: failed to delete base manifest {key}: {e}",
-                )),
+                Err(e) => failures.push(format!("{key}: {e}")),
             }
         }
-        Ok(deleted)
+        if failures.is_empty() {
+            Ok(deleted)
+        } else {
+            Err(Error::other(format!(
+                "failed to delete {} base manifest(s): {}",
+                failures.len(),
+                failures.join("; ")
+            )))
+        }
     }
 
     /// List every checkpoint recorded across all timeline segment files,
