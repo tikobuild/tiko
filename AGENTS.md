@@ -147,6 +147,22 @@ I/O/cache engine. Key modules:
   watermark would let R1 delete them). `tiko_pitr prune` is the manual
   repair path. This supersedes the old "base manifests are never deleted"
   posture — they are now trimmed to the window.
+  Databases the control plane has retired (`status: "deleted"` in
+  `db_meta.json`, permanent — GC never writes the marker) are reclaimed
+  wholesale: their manifests are never decoded into the min-map (live
+  descendants pin the original chunk owners directly, so the deleted db's
+  pins are redundant), a chunk under the deleted namespace survives only if
+  its exact `(db_id, tag, version)` is pinned by a live db's decoded
+  watermark manifest (no watermark horizon — a deleted db has no in-flight
+  writes), then `bases/`/`timeline/`/`wal/`/`backup/` are purged, and
+  `db_meta.json` is deleted last, only once nothing else remains — chunks
+  still pinned by live branches keep the marker until the last pin advances
+  past them. A missing/corrupt marker is treated as live. Control-plane
+  contract (also documented on `DbMetaInner`): the marker is permanent, and
+  must not be written while a PITR recovery of the db or a `tiko_branch
+  restore` FROM it is in flight — a zero-manifest branch mid-restore
+  contributes no pins, so GC would reclaim chunks the branch is about to
+  read; GC cannot see either race.
 
 ### `smgr` (crate `smgr`, lib `tikosmgr`) — storage manager interface
 Implements the PG `smgr` interface (`smgr_impl/*.rs`: open, close, create,
@@ -286,8 +302,11 @@ recoverability, and on restart the worker reconciles any cache-dirty state.
   stale manifests itself, then treats the db as healthy; `--no-auto-repair`
   or a repair delete failure falls back to degraded mode (no manifest trim,
   chunks swept against per-timeline watermarks). Regressions and repairs
-  are reported. Never touches WAL
-  or `backup/` tarballs.
+  are reported. Databases marked deleted by the control plane
+  (`status: "deleted"` in `db_meta.json`) are reclaimed wholesale — chunks
+  not pinned by any live db's watermark, then `bases/`/`timeline/`/`wal/`/
+  `backup/`, then the marker last. Never touches WAL or `backup/` tarballs
+  of live dbs.
 - `pitr.rs` — recovery-config helpers (`postgresql.auto.conf` recovery block),
   crash-safe PGDATA snapshot/restore excluding the bulk `tiko/` dir.
 - `pg_stubs.rs` — standalone binaries statically link `core`/`pgsys`, which

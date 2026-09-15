@@ -37,7 +37,8 @@
 //!
 //! Safety properties (by construction):
 //! - Unparseable keys are never deleted — warned about and kept.
-//! - Databases with zero manifests (e.g. a branch mid-restore) are skipped.
+//! - Databases with zero manifests (e.g. a branch mid-restore) are skipped
+//!   — unless marked deleted (see below).
 //! - All deletes tolerate `is_not_found` (idempotent, re-runnable), and a
 //!   stale watermark only ever deletes *less*, so concurrent
 //!   GC/compaction/branch/PITR races are safe.
@@ -47,7 +48,8 @@
 //! Known v1 limitation: superseded versions *above* the watermark (chunk
 //! rewritten between manifests, crash garbage newer than the watermark) are
 //! never collected — the watermark scheme trades that for safety. Sealed WAL
-//! and `backup/` tarballs are out of scope.
+//! and `backup/` tarballs of LIVE dbs are out of scope (deleted dbs are
+//! reclaimed wholesale — see below).
 //!
 //! # Post-PITR regression: degraded sweep
 //!
@@ -89,6 +91,47 @@
 //! degraded sweep for that db (a partially repaired list may still be
 //! regressed); `tiko_pitr prune` remains the manual repair path. Branches
 //! never regress: their LSNs continue past the fork point, monotone.
+//!
+//! # Deleted databases
+//!
+//! The control plane retires a database by writing `status: "deleted"` into
+//! its `db_meta.json` (permanent, no undo; GC never writes the marker, it
+//! only reclaims). A deleted db skips trim/watermark/decode entirely and is
+//! reclaimed in one pass, in this order:
+//!
+//! 1. **Chunk sweep** — a chunk under a deleted namespace is kept iff its
+//!    exact `(db_id, tag, version)` is pinned by a LIVE db's decoded
+//!    watermark manifest (`pins_into_deleted`), else deleted. Deleted dbs
+//!    are never decoded into the min-map: `ChunkRef.db_id` names the
+//!    original writer, so every live descendant pins the owner directly and
+//!    the deleted db's own pins are redundant. There is no watermark horizon
+//!    either — a deleted db has no in-flight writes — so the v1 limitation
+//!    above does not apply and above-watermark garbage drains too.
+//! 2. **Family purge** — `bases/`, `timeline/`, `wal/`, `backup/` objects
+//!    are deleted wholesale. `chunks/` is only ever removed by the pin-set
+//!    sweep, never by prefix.
+//! 3. **Marker last** — `db_meta.json` is deleted only when nothing else
+//!    remains under the namespace: chunks still pinned by live branches,
+//!    unknown-family keys, or a delete failure all keep it (with a warning),
+//!    so an interrupted pass resumes idempotently on the next run. A
+//!    namespace still serving live branches therefore drains gradually over
+//!    successive passes as their watermarks advance past inherited refs.
+//!
+//! A `db_meta.json` that is missing, corrupt, or lacks a `status` field is
+//! treated as live — a marker must never be imagined.
+//!
+//! **Control-plane contract** (also on `DbMetaInner`, the schema owner):
+//! the marker is permanent once written, and it must NOT be written while
+//! (a) a `tiko_branch restore` FROM this db is in flight — a zero-manifest
+//! branch mid-restore contributes no pins, so the sweep would reclaim
+//! parent chunks the branch is about to read — or (b) a PITR recovery of
+//! this db is in flight. GC cannot see either race; sequencing those
+//! operations is the control plane's duty.
+//!
+//! Dry-run simulates successful deletes: every deletion count in the report
+//! (the marker included) assumes no delete fails, so an `--execute` run
+//! that hits a delete failure may reclaim less than the dry run reported —
+//! including keeping a marker the dry run counted as deleted.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -97,7 +140,7 @@ use pgsys::timeline_id::TimelineId;
 use serde::Serialize;
 
 use crate::chunk::ChunkTag;
-use crate::db::{DbNamespace, parse_chunk_key};
+use crate::db::{DbNamespace, db_meta_is_deleted, parse_chunk_key};
 use crate::error::{Error, Result};
 use crate::manifest::Manifest;
 use crate::storage::ObjectStorage;
@@ -129,6 +172,10 @@ pub enum GcDbMode {
     /// LSN regression across timelines (interrupted post-PITR prune): no
     /// manifest trim; chunks swept against per-timeline watermarks.
     Degraded,
+    /// `db_meta.json` carries `status: "deleted"` (control-plane written,
+    /// permanent): no trim/watermark/decode — chunks swept against the
+    /// exact live-pin set, other key families purged, marker deleted last.
+    Deleted,
 }
 
 /// Per-database outcome folded into [`GcReport::dbs`].
@@ -153,6 +200,12 @@ pub struct DbGcReport {
     /// Chunk objects deleted (or that would be deleted, when `dry_run`).
     pub chunks_deleted: u64,
     pub chunks_kept: u64,
+    /// Non-chunk, non-manifest objects deleted under a deleted db's
+    /// namespace (timeline segments, WAL objects, backups, the
+    /// `db_meta.json` marker itself); zero for live dbs. Dry-run simulates
+    /// successful deletes: a real run that hits a delete failure may delete
+    /// fewer and keep the marker.
+    pub objects_deleted: u64,
 }
 
 /// A database found post-PITR regressed at pass start (see module docs):
@@ -188,6 +241,9 @@ pub struct GcReport {
     pub chunks_scanned: u64,
     pub chunks_deleted: u64,
     pub chunks_kept: u64,
+    /// Non-chunk objects purged from deleted dbs' namespaces (timeline
+    /// segments, WAL, backups, `db_meta.json` markers).
+    pub objects_deleted: u64,
     /// Non-fatal anomalies: unparseable keys kept, individual delete failures.
     pub warnings: Vec<String>,
 }
@@ -254,6 +310,30 @@ pub fn run_gc(storage: &dyn ObjectStorage, cfg: &GcConfig) -> Result<GcReport> {
         .filter_map(|k| k.split('/').nth(1)?.parse().ok())
         .collect();
 
+    // ── Deleted-db detection ────────────────────────────────────────────
+    // The control plane marks a db deleted by writing status="deleted" into
+    // db_meta.json (permanent; GC never writes the marker). A missing or
+    // corrupt marker is live: deletion must never be imagined.
+    let mut deleted_dbs: HashSet<u64> = HashSet::new();
+    for &db_id in &db_ids {
+        let key = DbNamespace::new(cfg.org_id, db_id).db_meta();
+        match storage.get(&key) {
+            Ok(bytes) => match db_meta_is_deleted(&bytes) {
+                Some(true) => {
+                    deleted_dbs.insert(db_id);
+                }
+                Some(false) => {}
+                None => report.warnings.push(format!(
+                    "db {db_id}: unparseable db_meta.json; treated as live"
+                )),
+            },
+            Err(e) if e.is_not_found() => {}
+            Err(e) => report.warnings.push(format!(
+                "db {db_id}: failed to read db_meta.json ({e}); treated as live"
+            )),
+        }
+    }
+
     // ── Manifest trim + watermark selection ─────────────────────────────
     let mut watermarks: HashMap<u64, Checkpoint> = HashMap::new();
     // Manifests to decode into the min-map, per db: the single watermark for
@@ -276,6 +356,16 @@ pub fn run_gc(storage: &dyn ObjectStorage, cfg: &GcConfig) -> Result<GcReport> {
             manifests_found: ckpts.len() as u64,
             ..Default::default()
         };
+
+        // Deleted db (see module docs): reclaimed wholesale — no regression
+        // check, no trim, no watermark, no decode. Chunks are swept against
+        // the exact live-pin set in the sweep below; the remaining key
+        // families and the marker are purged after it.
+        if deleted_dbs.contains(&db_id) {
+            db.mode = GcDbMode::Deleted;
+            dbs.insert(db_id, db);
+            continue;
+        }
 
         // Post-PITR regression (see module docs): recover's manifest prune
         // was interrupted and never re-driven. With auto-repair, delete the
@@ -397,6 +487,11 @@ pub fn run_gc(storage: &dyn ObjectStorage, cfg: &GcConfig) -> Result<GcReport> {
     // ── Watermark decode → min-version map ──────────────────────────────
     let tmp = tempfile::tempdir()?;
     let mut min_versions: HashMap<(u64, ChunkTag), Checkpoint> = HashMap::new();
+    // Exact chunk versions that LIVE dbs pin inside deleted namespaces —
+    // the only chunks surviving a deleted db's sweep. Deleted dbs are never
+    // decoded themselves: their pins are redundant because ChunkRef.db_id
+    // names the original writer, so live descendants pin the owner directly.
+    let mut pins_into_deleted: HashSet<(u64, ChunkTag, Checkpoint)> = HashSet::new();
     for (db_id, db) in dbs.iter_mut() {
         let Some(manifest_ckpts) = decode_sets.get(db_id) else {
             continue;
@@ -408,10 +503,14 @@ pub fn run_gc(storage: &dyn ObjectStorage, cfg: &GcConfig) -> Result<GcReport> {
             let manifest = Manifest::from_bytes(&bytes, &tmp.path().join(format!("{db_id}-{wm}")))?;
             for (tag, cref) in manifest.read_all_entries()? {
                 let version = Checkpoint::new(TimelineId::new(cref.timeline_id), cref.lsn);
-                min_versions
-                    .entry((cref.db_id, tag))
-                    .and_modify(|v| *v = (*v).min(version))
-                    .or_insert(version);
+                if deleted_dbs.contains(&cref.db_id) {
+                    pins_into_deleted.insert((cref.db_id, tag, version));
+                } else {
+                    min_versions
+                        .entry((cref.db_id, tag))
+                        .and_modify(|v| *v = (*v).min(version))
+                        .or_insert(version);
+                }
                 if cref.db_id != *db_id {
                     foreign.insert(cref.db_id);
                 }
@@ -431,6 +530,16 @@ pub fn run_gc(storage: &dyn ObjectStorage, cfg: &GcConfig) -> Result<GcReport> {
                 .warnings
                 .push(format!("unparseable chunk key kept: {key}"));
             report.chunks_kept += 1;
+            // Per-db attribution matters for deleted dbs: a kept key blocks
+            // their marker deletion.
+            if let Some(db) = key
+                .split('/')
+                .nth(1)
+                .and_then(|id| id.parse::<u64>().ok())
+                .and_then(|id| dbs.get_mut(&id))
+            {
+                db.chunks_kept += 1;
+            }
             continue;
         };
         if let Some(db) = dbs.get_mut(&parts.db_id) {
@@ -438,13 +547,19 @@ pub fn run_gc(storage: &dyn ObjectStorage, cfg: &GcConfig) -> Result<GcReport> {
         }
 
         let version = Checkpoint::new(parts.timeline_id, parts.lsn);
-        let delete = match min_versions.get(&(parts.db_id, parts.tag)) {
-            // R1: superseded below the minimum version any watermark pins.
-            Some(min) => version < *min,
-            // R2: unreferenced at/below the owning db's watermark checkpoint.
-            None => watermarks
-                .get(&parts.db_id)
-                .is_some_and(|wm| version <= *wm),
+        let delete = if deleted_dbs.contains(&parts.db_id) {
+            // Deleted db: keep only exact versions a live watermark pins —
+            // there is no in-flight work, so no watermark horizon applies.
+            !pins_into_deleted.contains(&(parts.db_id, parts.tag, version))
+        } else {
+            match min_versions.get(&(parts.db_id, parts.tag)) {
+                // R1: superseded below the minimum version any watermark pins.
+                Some(min) => version < *min,
+                // R2: unreferenced at/below the owning db's watermark checkpoint.
+                None => watermarks
+                    .get(&parts.db_id)
+                    .is_some_and(|wm| version <= *wm),
+            }
         };
 
         let mut deleted = delete;
@@ -470,6 +585,95 @@ pub fn run_gc(storage: &dyn ObjectStorage, cfg: &GcConfig) -> Result<GcReport> {
                 db.chunks_deleted += 1;
             } else {
                 db.chunks_kept += 1;
+            }
+        }
+    }
+
+    // ── Deleted-db purge: non-chunk families, then the marker ───────────
+    // Driven by the pass-start listing — nothing writes to a deleted
+    // namespace. The marker is deleted strictly last and only when the
+    // namespace would be empty, so an interrupted pass resumes on the next
+    // run; a namespace still serving live branches drains gradually as
+    // their watermarks advance past inherited refs.
+    for &db_id in &deleted_dbs {
+        let ns = DbNamespace::new(cfg.org_id, db_id);
+        let prefix = format!("{ns}/");
+        let marker = ns.db_meta();
+        let mut failed = false;
+        let mut unknown = 0u64;
+        let mut first_unknown: Option<&str> = None;
+        let mut manifests = 0u64;
+        let mut objects = 0u64;
+        for key in keys
+            .iter()
+            .filter(|k| k.starts_with(&prefix) && **k != marker)
+        {
+            let family = key[prefix.len()..].split('/').next().unwrap_or("");
+            match family {
+                // Chunks are only ever removed by the pin-set sweep above.
+                "chunks" => {}
+                "bases" | "timeline" | "wal" | "backup" => {
+                    let mut gone = true;
+                    if !cfg.dry_run {
+                        match storage.delete(key) {
+                            Ok(()) => {}
+                            Err(e) if e.is_not_found() => {}
+                            Err(e) => {
+                                report.warnings.push(format!("failed to delete {key}: {e}"));
+                                gone = false;
+                            }
+                        }
+                    }
+                    if gone {
+                        if family == "bases" {
+                            manifests += 1;
+                        } else {
+                            objects += 1;
+                        }
+                    } else {
+                        failed = true;
+                    }
+                }
+                _ => {
+                    unknown += 1;
+                    if first_unknown.is_none() {
+                        first_unknown = Some(key);
+                    }
+                }
+            }
+        }
+        // Aggregated per db, not per key: unknown keys block the marker
+        // forever, so a per-key warning would flood every pass.
+        if let Some(first) = first_unknown {
+            report.warnings.push(format!(
+                "db {db_id}: {unknown} unknown key(s) kept, blocking marker deletion \
+                 (e.g. {first}); manual cleanup required"
+            ));
+        }
+        let db = dbs.get_mut(&db_id).expect("deleted db has a report entry");
+        db.manifests_trimmed += manifests;
+        db.objects_deleted += objects;
+        report.manifests_trimmed += manifests;
+        report.objects_deleted += objects;
+        // Marker last, only when nothing else remains: live-pinned or
+        // unparseable chunks (chunks_kept), unknown keys, failed deletes.
+        if !failed && unknown == 0 && db.chunks_kept == 0 {
+            let mut gone = true;
+            if !cfg.dry_run {
+                match storage.delete(&marker) {
+                    Ok(()) => {}
+                    Err(e) if e.is_not_found() => {}
+                    Err(e) => {
+                        report
+                            .warnings
+                            .push(format!("failed to delete {marker}: {e}"));
+                        gone = false;
+                    }
+                }
+            }
+            if gone {
+                db.objects_deleted += 1;
+                report.objects_deleted += 1;
             }
         }
     }
@@ -1192,5 +1396,258 @@ mod tests {
         assert!(!is_regressed(&kept));
         // The max (live) timeline's manifests are never marked stale.
         assert!(kept.contains(&ckpt_tl(3, 150)));
+    }
+
+    // ── Deleted databases ───────────────────────────────────────────────
+
+    fn put_meta(f: &Fixture, db: u64, status: &str) {
+        let ns = DbNamespace::new(ORG, db);
+        let json = format!(r#"{{"status":"{status}"}}"#);
+        f.storage.put(&ns.db_meta(), json.as_bytes()).unwrap();
+    }
+
+    fn put_key(f: &Fixture, key: &str) {
+        f.storage.put(key, b"x").unwrap();
+    }
+
+    fn meta_exists(f: &Fixture, db: u64) -> bool {
+        let ns = DbNamespace::new(ORG, db);
+        f.storage.get(&ns.db_meta()).is_ok()
+    }
+
+    #[test]
+    fn deleted_db_fully_drains() {
+        let f = fixture();
+        let t = tag(100, 0);
+        put_manifest(&f, 5, ckpt(300), &[(t, cref(5, 250))]);
+        put_chunk(&f, 5, &t, &ckpt(250));
+        put_chunk(&f, 5, &t, &ckpt(100));
+        put_key(
+            &f,
+            &format!("{ORG}/5/timeline/00000001-000000000000012C.segment"),
+        );
+        put_key(
+            &f,
+            &format!("{ORG}/5/wal/00000001/0000000100000000000000A1"),
+        );
+        put_key(
+            &f,
+            &format!("{ORG}/5/wal/00000001/0000000100000000000000A2.chunks/0000000000000000"),
+        );
+        put_key(&f, &format!("{ORG}/5/wal/00000002/00000002.history"));
+        put_key(
+            &f,
+            &format!("{ORG}/5/backup/00000001/000000000000012C.tar.zst"),
+        );
+        put_key(
+            &f,
+            &format!("{ORG}/5/backup/00000001/000000000000012C.json"),
+        );
+        put_meta(&f, 5, "deleted");
+
+        let report = run_gc(&f.storage, &cfg(100, false)).unwrap();
+
+        let db = db_report(&report, 5);
+        assert_eq!(db.mode, GcDbMode::Deleted);
+        assert_eq!(db.chunks_deleted, 2);
+        assert_eq!(db.manifests_trimmed, 1);
+        // timeline(1) + wal(3) + backup(2) + marker(1).
+        assert_eq!(db.objects_deleted, 7);
+        assert_eq!(report.objects_deleted, 7);
+        let leftovers = f.storage.list_prefix(&format!("{ORG}/5/")).unwrap();
+        assert!(leftovers.is_empty(), "leftover keys: {leftovers:?}");
+    }
+
+    #[test]
+    fn deleted_db_shared_pins_keep_exact_live_versions() {
+        let f = fixture();
+        let t = tag(100, 0);
+        // Deleted db 5's manifests pin t@200 and t@300; live branch 6 pins
+        // exactly t@200 (inherited at the fork, never rewrote). Only t@200
+        // may survive — a min-merge bump would either delete t@200 (if the
+        // deleted db held the floor) or keep t@300 (above the floor).
+        put_manifest(&f, 5, ckpt(400), &[(t, cref(5, 200))]);
+        put_manifest(&f, 5, ckpt(500), &[(t, cref(5, 300))]);
+        put_manifest(&f, 6, ckpt(450), &[(t, cref(5, 200))]);
+        put_chunk(&f, 5, &t, &ckpt(100));
+        put_chunk(&f, 5, &t, &ckpt(200));
+        put_chunk(&f, 5, &t, &ckpt(250));
+        put_chunk(&f, 5, &t, &ckpt(300));
+        put_meta(&f, 5, "deleted");
+
+        let report = run_gc(&f.storage, &cfg(100, false)).unwrap();
+
+        assert!(chunk_exists(&f, 5, &t, &ckpt(200)));
+        for c in [ckpt(100), ckpt(250), ckpt(300)] {
+            assert!(!chunk_exists(&f, 5, &t, &c));
+        }
+        let db = db_report(&report, 5);
+        assert_eq!(db.mode, GcDbMode::Deleted);
+        assert_eq!(db.chunks_deleted, 3);
+        assert_eq!(db.chunks_kept, 1);
+        // Manifests purged, but the marker stays while a live-pinned chunk
+        // remains under the namespace.
+        assert!(!manifest_exists(&f, 5, ckpt(400)));
+        assert!(!manifest_exists(&f, 5, ckpt(500)));
+        assert!(meta_exists(&f, 5));
+        assert_eq!(db_report(&report, 6).references, vec![5]);
+    }
+
+    #[test]
+    fn deleted_db_reclaims_above_watermark_garbage() {
+        let f = fixture();
+        let t = tag(100, 0);
+        // For a live db, t@600 (a post-watermark rewrite pinned only by a
+        // newer manifest) would be kept by design; a deleted db has no
+        // in-flight work, so it drains.
+        put_manifest(&f, 5, ckpt(500), &[(t, cref(5, 450))]);
+        put_chunk(&f, 5, &t, &ckpt(450));
+        put_chunk(&f, 5, &t, &ckpt(600));
+        put_meta(&f, 5, "deleted");
+
+        let report = run_gc(&f.storage, &cfg(100, false)).unwrap();
+
+        assert!(!chunk_exists(&f, 5, &t, &ckpt(450)));
+        assert!(!chunk_exists(&f, 5, &t, &ckpt(600)));
+        assert_eq!(db_report(&report, 5).chunks_deleted, 2);
+        assert!(!meta_exists(&f, 5));
+    }
+
+    #[test]
+    fn deleted_db_contributes_no_min_map_pins() {
+        let f = fixture();
+        let t = tag(100, 0);
+        // Live parent 6 pins its own t@450. Deleted db 5's manifest pins the
+        // parent's old t@300 — that must not hold it alive.
+        put_manifest(&f, 6, ckpt(500), &[(t, cref(6, 450))]);
+        put_manifest(&f, 5, ckpt(400), &[(t, cref(6, 300))]);
+        put_chunk(&f, 6, &t, &ckpt(300));
+        put_chunk(&f, 6, &t, &ckpt(450));
+        put_meta(&f, 5, "deleted");
+
+        let report = run_gc(&f.storage, &cfg(100, false)).unwrap();
+
+        assert!(!chunk_exists(&f, 6, &t, &ckpt(300)));
+        assert!(chunk_exists(&f, 6, &t, &ckpt(450)));
+        assert_eq!(db_report(&report, 6).chunks_deleted, 1);
+    }
+
+    #[test]
+    fn deleted_db_marker_removed_after_last_pin_drops() {
+        let f = fixture();
+        let t = tag(100, 0);
+        put_manifest(&f, 5, ckpt(400), &[(t, cref(5, 200))]);
+        put_manifest(&f, 6, ckpt(450), &[(t, cref(5, 200))]); // branch pins it
+        put_chunk(&f, 5, &t, &ckpt(200));
+        put_meta(&f, 5, "deleted");
+
+        let report = run_gc(&f.storage, &cfg(100, false)).unwrap();
+        assert_eq!(db_report(&report, 5).mode, GcDbMode::Deleted);
+        assert!(chunk_exists(&f, 5, &t, &ckpt(200)));
+        assert!(meta_exists(&f, 5));
+        assert!(!manifest_exists(&f, 5, ckpt(400)));
+
+        // The branch advances: window 1 trims its old watermark, and the new
+        // one references only branch-owned chunks — the parent chunk is
+        // unpinned and the namespace (marker included) drains.
+        put_manifest(&f, 6, ckpt(500), &[(t, cref(6, 460))]);
+        put_manifest(&f, 6, ckpt(550), &[(t, cref(6, 470))]);
+        let report = run_gc(&f.storage, &cfg(1, false)).unwrap();
+
+        assert!(!chunk_exists(&f, 5, &t, &ckpt(200)));
+        assert!(!meta_exists(&f, 5));
+        assert_eq!(db_report(&report, 6).watermark, Some(ckpt(500)));
+        let leftovers = f.storage.list_prefix(&format!("{ORG}/5/")).unwrap();
+        assert!(leftovers.is_empty(), "leftover keys: {leftovers:?}");
+    }
+
+    #[test]
+    fn deleted_db_dry_run_reports_without_deleting() {
+        let f = fixture();
+        let t = tag(100, 0);
+        put_manifest(&f, 5, ckpt(300), &[(t, cref(5, 250))]);
+        put_chunk(&f, 5, &t, &ckpt(250));
+        put_key(&f, &format!("{ORG}/5/timeline/seg"));
+        put_meta(&f, 5, "deleted");
+
+        let report = run_gc(&f.storage, &cfg(100, true)).unwrap();
+
+        let db = db_report(&report, 5);
+        assert_eq!(db.mode, GcDbMode::Deleted);
+        assert_eq!(db.chunks_deleted, 1);
+        assert_eq!(db.manifests_trimmed, 1);
+        assert_eq!(db.objects_deleted, 2); // timeline object + marker
+        assert!(chunk_exists(&f, 5, &t, &ckpt(250)));
+        assert!(manifest_exists(&f, 5, ckpt(300)));
+        assert!(meta_exists(&f, 5));
+    }
+
+    #[test]
+    fn corrupt_db_meta_treated_as_live() {
+        let f = fixture();
+        let t = tag(100, 0);
+        for lsn in [100, 200, 300] {
+            put_manifest(&f, 5, ckpt(lsn), &[(t, cref(5, 50))]);
+        }
+        put_chunk(&f, 5, &t, &ckpt(10));
+        f.storage
+            .put(&DbNamespace::new(ORG, 5).db_meta(), b"not json")
+            .unwrap();
+
+        let report = run_gc(&f.storage, &cfg(1, false)).unwrap();
+
+        // Normal GC applies: window-1 trim + R1, warning recorded, the
+        // marker object itself is never touched.
+        let db = db_report(&report, 5);
+        assert_eq!(db.mode, GcDbMode::Healthy);
+        assert_eq!(db.manifests_trimmed, 1);
+        assert_eq!(db.chunks_deleted, 1);
+        assert!(report.warnings.iter().any(|w| w.contains("db_meta")));
+        assert!(meta_exists(&f, 5));
+    }
+
+    #[test]
+    fn deleted_db_unknown_keys_kept_and_block_marker() {
+        let f = fixture();
+        let t = tag(100, 0);
+        put_manifest(&f, 5, ckpt(300), &[(t, cref(5, 250))]);
+        put_chunk(&f, 5, &t, &ckpt(250));
+        let weird = format!("{ORG}/5/strange/key");
+        let weird2 = format!("{ORG}/5/zzz/other");
+        put_key(&f, &weird);
+        put_key(&f, &weird2);
+        put_meta(&f, 5, "deleted");
+
+        let report = run_gc(&f.storage, &cfg(100, false)).unwrap();
+
+        assert!(!chunk_exists(&f, 5, &t, &ckpt(250)));
+        assert!(!manifest_exists(&f, 5, ckpt(300)));
+        assert!(f.storage.get(&weird).is_ok());
+        assert!(f.storage.get(&weird2).is_ok());
+        assert!(meta_exists(&f, 5));
+        // Aggregated: one warning per db per pass, not one per key.
+        let unknown_warnings: Vec<_> = report
+            .warnings
+            .iter()
+            .filter(|w| w.contains("unknown key"))
+            .collect();
+        assert_eq!(unknown_warnings.len(), 1);
+        assert!(unknown_warnings[0].contains("2 unknown key(s)"));
+        // First key in sorted order is the example.
+        assert!(unknown_warnings[0].contains(&weird));
+    }
+
+    #[test]
+    fn deleted_db_without_manifests_still_drains() {
+        let f = fixture();
+        put_chunk(&f, 5, &tag(100, 0), &ckpt(100));
+        put_meta(&f, 5, "deleted");
+
+        let report = run_gc(&f.storage, &cfg(100, false)).unwrap();
+
+        assert_eq!(db_report(&report, 5).mode, GcDbMode::Deleted);
+        assert!(!chunk_exists(&f, 5, &tag(100, 0), &ckpt(100)));
+        let leftovers = f.storage.list_prefix(&format!("{ORG}/5/")).unwrap();
+        assert!(leftovers.is_empty(), "leftover keys: {leftovers:?}");
     }
 }

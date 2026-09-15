@@ -6,7 +6,12 @@
 #   - a dry run deletes nothing,
 #   - --execute trims the parent to window+1 manifests and collects garbage,
 #   - branch-pinned parent chunks survive (COW reads still work post-GC),
-#   - both instances restart healthy and accept writes.
+#   - both instances restart healthy and accept writes,
+#   - a db marked deleted (db_meta.json) is reclaimed: non-chunk key families
+#     purged, chunks kept only where a live branch pins them, marker retained
+#     until the namespace is empty,
+#   - the branch survives its parent's deletion (COW reads + writes),
+#   - a childless deleted db drains completely, marker included.
 # Post-PITR degraded-mode sweep is covered by core unit tests (cargo test -p core).
 
 set -e  # Exit on any error
@@ -221,9 +226,89 @@ if [ "${PARENT_COUNT}" != "201" ] || [ "${BRANCH_COUNT}" != "201" ]; then
   exit 1
 fi
 
-# Cleanup.
+# 9. Deleted-db reclamation: mark the parent (db 34) deleted via its
+#    db_meta.json (the control plane's job in a deployment; written directly
+#    into the S3Sim tree here — .json objects are stored uncompressed), rerun
+#    GC, and verify the parent's namespace is purged except the chunks the
+#    branch still pins, with the marker retained.
+echo "--- mark parent db deleted + tiko_gc --execute ---"
 $PG_BIN_DIR/pg_ctl -D "${BRANCH_DIR}" stop -m fast -w
 $PG_BIN_DIR/pg_ctl -D "${TEST_DIR}" stop -m fast -w
+
+S3SIM_DB34="${TIKO_STORAGE_ROOT}/s3sim/${TIKO_ORG_ID}/34"
+PARENT_META="${S3SIM_DB34}/db_meta.json"
+PARENT_CHUNKS_PRE_DELETE=$(count_chunks 34)
+echo '{"status":"deleted"}' > "${PARENT_META}"
+
+"${TIKO_BIN_DIR}/tiko_gc" --org "${TIKO_ORG_ID}" --window "${GC_WINDOW}" --execute | tee "${TEST_WORK_DIR}/gc_deleted.out"
+
+if ! grep -q "mode:.*deleted (reclaiming namespace)" "${TEST_WORK_DIR}/gc_deleted.out"; then
+  echo "GC FAILED: db 34 not reported as deleted" >&2; exit 1
+fi
+if [ "$(count_manifests 34)" != "0" ]; then
+  echo "GC FAILED: deleted parent's manifests not purged" >&2; exit 1
+fi
+for fam in timeline wal backup; do
+  if find "${S3SIM_DB34}/${fam}" -type f 2>/dev/null | grep -q .; then
+    echo "GC FAILED: deleted parent's ${fam}/ not purged" >&2; exit 1
+  fi
+done
+PARENT_CHUNKS_AFTER_DELETE=$(count_chunks 34)
+echo "parent chunks: ${PARENT_CHUNKS_PRE_DELETE} -> ${PARENT_CHUNKS_AFTER_DELETE} (branch-pinned survivors)"
+if [ "${PARENT_CHUNKS_AFTER_DELETE}" -eq 0 ] || \
+   [ "${PARENT_CHUNKS_AFTER_DELETE}" -ge "${PARENT_CHUNKS_PRE_DELETE}" ]; then
+  echo "GC FAILED: expected fewer-but-nonzero parent chunks after deletion" >&2; exit 1
+fi
+# The branch still pins parent chunks, so the marker must stay.
+if [ ! -f "${PARENT_META}" ]; then
+  echo "GC FAILED: marker removed while branch-pinned chunks remain" >&2; exit 1
+fi
+
+# 10. The branch must survive its parent's deletion: COW reads of the pinned
+#     parent chunks still work, and writes still land in its own namespace.
+echo "--- verify branch survives parent deletion ---"
+TIKO_LOCAL_PATH="${BRANCH_LOCAL_DIR}" "${TIKO_BIN_DIR}/tiko_branch" restart \
+  --db-id 35 \
+  --pgdata "${BRANCH_DIR}" --branch-port 5433 \
+  --pg-ctl "${PG_BIN_DIR}/pg_ctl"
+
+BRANCH_COUNT=$($PG_BIN_DIR/psql -p 5433 -d postgres -Atqc "select count(*) from gc_live")
+echo "gc_live rows on branch after parent deletion: ${BRANCH_COUNT} (expect 201)"
+if [ "${BRANCH_COUNT}" != "201" ]; then
+  echo "GC FAILED: branch lost COW data when the parent was reclaimed" >&2
+  $PG_BIN_DIR/pg_ctl -D "${BRANCH_DIR}" stop -m fast -w 2>/dev/null || true
+  exit 1
+fi
+$PG_BIN_DIR/psql -p 5433 -d postgres -c "insert into gc_live values(203,'post_delete_branch'); checkpoint;" >/dev/null
+BRANCH_COUNT=$($PG_BIN_DIR/psql -p 5433 -d postgres -Atqc "select count(*) from gc_live")
+if [ "${BRANCH_COUNT}" != "202" ]; then
+  echo "GC FAILED: branch writes broken after parent deletion" >&2
+  $PG_BIN_DIR/pg_ctl -D "${BRANCH_DIR}" stop -m fast -w 2>/dev/null || true
+  exit 1
+fi
+$PG_BIN_DIR/pg_ctl -D "${BRANCH_DIR}" stop -m fast -w
+
+# 11. A deleted db with no live pins drains completely, marker included.
+echo "--- childless deleted db drains fully ---"
+SYN="${TIKO_STORAGE_ROOT}/s3sim/${TIKO_ORG_ID}/99"
+mkdir -p "${SYN}/chunks/00000001/0000000000000064/1663/5/2619.0" \
+         "${SYN}/bases/00000001" "${SYN}/wal/00000001" "${SYN}/timeline"
+echo x > "${SYN}/chunks/00000001/0000000000000064/1663/5/2619.0/42"
+echo x > "${SYN}/bases/00000001/0000000000000064.manifest"
+echo x > "${SYN}/wal/00000001/000000010000000000000001"
+echo x > "${SYN}/timeline/fake.segment"
+echo '{"status":"deleted"}' > "${SYN}/db_meta.json"
+
+"${TIKO_BIN_DIR}/tiko_gc" --org "${TIKO_ORG_ID}" --window "${GC_WINDOW}" --execute >/dev/null
+if find "${SYN}" -type f 2>/dev/null | grep -q .; then
+  echo "GC FAILED: childless deleted db did not fully drain:" >&2
+  find "${SYN}" >&2
+  exit 1
+fi
+
+# Cleanup.
+$PG_BIN_DIR/pg_ctl -D "${BRANCH_DIR}" stop -m fast -w 2>/dev/null || true
+$PG_BIN_DIR/pg_ctl -D "${TEST_DIR}" stop -m fast -w 2>/dev/null || true
 rm -f "${TIKO_PACK}"
 
 echo

@@ -281,6 +281,15 @@ impl fmt::Display for DbNamespace {
     }
 }
 
+/// `db_meta.json` schema. `status`/`deleted_at` form the deletion marker,
+/// written ONLY by the control plane (never by Tiko). Writer contract:
+/// - `status: "deleted"` is PERMANENT — there is no undo.
+/// - It must not be written while a `tiko_branch restore` FROM this db is in
+///   flight: a zero-manifest branch mid-restore contributes no pins to GC,
+///   so GC would reclaim parent chunks the branch is about to read.
+/// - It must not be written while a PITR recovery of this db is in flight.
+///
+/// GC cannot see either race; sequencing is the control plane's duty.
 #[derive(Serialize, Deserialize, Clone)]
 struct DbMetaInner {
     #[serde(flatten)]
@@ -331,6 +340,23 @@ impl DbMeta {
         let inner = self.inner.lock().unwrap();
         serde_json::to_vec(&*inner).expect("failed to serialize DbMetaInner")
     }
+}
+
+/// Lenient `status == "deleted"` check for GC's deleted-db detection. Parses
+/// only the `status` field — the control plane owns the `db_meta.json`
+/// writer (see the writer contract on [`DbMetaInner`]), so GC must not
+/// couple to the full schema (which `DbMeta::load_from_json_bytes` would
+/// also panic on). `None` on unparseable JSON: callers must treat that as
+/// live (and warn), since a corrupt marker must never trigger reclamation.
+pub(crate) fn db_meta_is_deleted(bytes: &[u8]) -> Option<bool> {
+    #[derive(Deserialize)]
+    struct StatusOnly<'a> {
+        #[serde(default)]
+        status: &'a str,
+    }
+    serde_json::from_slice::<StatusOnly>(bytes)
+        .ok()
+        .map(|s| s.status == "deleted")
 }
 
 #[cfg(test)]
@@ -483,5 +509,18 @@ mod tests {
             None
         );
         assert_eq!(parse_chunk_key("12/5/db_meta.json"), None);
+    }
+
+    #[test]
+    fn db_meta_is_deleted_parses_leniently() {
+        assert_eq!(db_meta_is_deleted(br#"{"status":"deleted"}"#), Some(true));
+        assert_eq!(db_meta_is_deleted(br#"{"status":"active"}"#), Some(false));
+        // Missing field and unknown fields are tolerated.
+        assert_eq!(db_meta_is_deleted(br#"{"other":1}"#), Some(false));
+        // Unparseable JSON → None (caller treats as live + warns).
+        assert_eq!(db_meta_is_deleted(b"not json"), None);
+        // Full-schema bytes from DbMeta parse too (status defaults to active).
+        let meta = DbMeta::new(DbNamespace::new(12, 5));
+        assert_eq!(db_meta_is_deleted(&meta.to_json_bytes()), Some(false));
     }
 }

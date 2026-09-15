@@ -4,7 +4,10 @@
 //! deletions. Pass `--execute` to actually delete. See `core::gc` for the
 //! algorithm (watermark rules R1/R2, window+1 manifest retention with a
 //! hidden watermark manifest, auto-repair of post-PITR regressed manifest
-//! lists — `--no-auto-repair` to disable).
+//! lists — `--no-auto-repair` to disable). Databases the control plane has
+//! marked deleted (`status` in `db_meta.json`) are reclaimed wholesale:
+//! chunks not pinned by any live db, then `bases/`/`timeline/`/`wal/`/
+//! `backup/`, then the marker itself.
 //!
 //! Storage is located via `TIKO_STORAGE_ROOT` (default `$PGDATA/tiko`); the
 //! org comes from `--org` or `TIKO_ORG_ID`. Unlike `tiko_pitr`, this tool
@@ -17,7 +20,7 @@ use clap::Parser;
 
 use core::env;
 use core::error::{Error, Result};
-use core::gc::{GcConfig, GcReport, run_gc};
+use core::gc::{GcConfig, GcDbMode, GcReport, run_gc};
 use core::storage::Storage;
 
 // Standalone process (not loaded into the postmaster); `cli::pg_stubs` supplies
@@ -122,8 +125,12 @@ fn print_human(report: &GcReport) {
     for db in &report.dbs {
         println!();
         println!("db {}", db.db_id);
+        if db.mode == GcDbMode::Deleted {
+            println!("  mode:       deleted (reclaiming namespace)");
+        }
         match db.watermark {
             Some(wm) => println!("  watermark:  {wm}"),
+            None if db.mode == GcDbMode::Deleted => println!("  watermark:  none (deleted db)"),
             None => println!("  watermark:  none (no manifests — skipped)"),
         }
         if let Some(d) = report.degraded_dbs.iter().find(|d| d.db_id == db.db_id) {
@@ -139,14 +146,29 @@ fn print_human(report: &GcReport) {
         if !db.references.is_empty() {
             println!("  references: {:?}", db.references);
         }
+        let manifest_verb = if db.mode == GcDbMode::Deleted {
+            if report.dry_run {
+                "would purge"
+            } else {
+                "purged"
+            }
+        } else {
+            trimmed
+        };
         println!(
             "  manifests:  {} found, {} {}",
-            db.manifests_found, db.manifests_trimmed, trimmed
+            db.manifests_found, db.manifests_trimmed, manifest_verb
         );
         println!(
             "  chunks:     {} scanned, {} {}, {} kept",
             db.chunks_scanned, db.chunks_deleted, deleted, db.chunks_kept
         );
+        if db.objects_deleted > 0 {
+            println!(
+                "  objects:    {} {} (timeline/WAL/backup/marker)",
+                db.objects_deleted, deleted
+            );
+        }
     }
 
     let repaired_seg = if report.manifests_repaired > 0 {
@@ -159,9 +181,14 @@ fn print_human(report: &GcReport) {
     } else {
         String::new()
     };
+    let objects_seg = if report.objects_deleted > 0 {
+        format!(", {} object(s) {}", report.objects_deleted, deleted)
+    } else {
+        String::new()
+    };
     println!();
     println!(
-        "total:      {} manifest(s) {}, {} chunk(s) scanned, {} {}, {} kept{repaired_seg}",
+        "total:      {} manifest(s) {}, {} chunk(s) scanned, {} {}, {} kept{repaired_seg}{objects_seg}",
         report.manifests_trimmed,
         trimmed,
         report.chunks_scanned,
