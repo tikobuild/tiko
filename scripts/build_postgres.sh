@@ -4,6 +4,7 @@
 # target/pg-install. Run once on a fresh checkout; re-runnable.
 #
 # Usage: ./scripts/build_postgres.sh
+#        TIKO_SKIP_DEPS=1 ./scripts/build_postgres.sh
 
 set -euo pipefail
 
@@ -20,37 +21,77 @@ fi
 
 # 2. Install build dependencies.
 OS="$(uname)"
-if [ "${OS}" = "Darwin" ]; then
-    if ! command -v brew &>/dev/null; then
-        echo "ERROR: Homebrew is not installed. Install from https://brew.sh" >&2
-        exit 1
-    fi
-    if ! xcode-select -p &>/dev/null; then
-        echo "ERROR: Xcode Command Line Tools are not installed. Run: xcode-select --install" >&2
-        exit 1
-    fi
-    echo "Installing build dependencies (macOS)..."
-    brew install flex bison readline zlib pkg-config ccache
-    # macOS ships outdated flex/bison; prefer Homebrew's.
-    export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:${PATH}"
-    export PKG_CONFIG_PATH="$(brew --prefix readline)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
-    # Pin deployment target to the SDK's major version so C deps built by the
-    # Rust `cc` crate (zstd-sys in libtikosmgr.a) match clang's default floor —
-    # otherwise ld warns "built for newer macOS version ... than being linked".
-    export MACOSX_DEPLOYMENT_TARGET="$(xcrun --show-sdk-version | cut -d. -f1).0"
-elif [ "${OS}" = "Linux" ]; then
-    echo "Installing build dependencies (Linux)..."
-    sudo apt-get update
-    sudo apt-get install -y \
-        build-essential libreadline-dev zlib1g-dev flex bison \
-        libxml2-dev libxslt-dev libssl-dev libxml2-utils xsltproc \
-        ccache pkg-config
+SKIP_DEPS="${TIKO_SKIP_DEPS:-0}"
+
+if [ "${SKIP_DEPS}" = "1" ]; then
+    echo "Skipping build dependency installation (TIKO_SKIP_DEPS=1)"
 else
-    echo "ERROR: Unsupported OS: ${OS}" >&2
+    if [ "${OS}" = "Darwin" ]; then
+        if ! command -v brew &>/dev/null; then
+            echo "ERROR: Homebrew is not installed. Install from https://brew.sh" >&2
+            exit 1
+        fi
+        if ! xcode-select -p &>/dev/null; then
+            echo "ERROR: Xcode Command Line Tools are not installed. Run: xcode-select --install" >&2
+            exit 1
+        fi
+        echo "Installing build dependencies (macOS)..."
+        brew install flex bison readline zlib pkg-config ccache
+        # macOS ships outdated flex/bison; prefer Homebrew's.
+        export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:${PATH}"
+        export PKG_CONFIG_PATH="$(brew --prefix readline)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+        # Pin deployment target to the SDK's major version so C deps built by the
+        # Rust `cc` crate (zstd-sys in libtikosmgr.a) match clang's default floor —
+        # otherwise ld warns "built for newer macOS version ... than being linked".
+        export MACOSX_DEPLOYMENT_TARGET="$(xcrun --show-sdk-version | cut -d. -f1).0"
+    elif [ "${OS}" = "Linux" ]; then
+        if [ -f /etc/alpine-release ]; then
+            echo "Installing build dependencies (Alpine)..."
+            if [ "$(id -u)" -eq 0 ]; then
+                SUDO=""
+            elif command -v sudo &>/dev/null; then
+                SUDO="sudo"
+            else
+                echo "ERROR: Root or sudo is required to install Alpine packages." >&2
+                echo "Install them as root, then rerun with TIKO_SKIP_DEPS=1." >&2
+                exit 1
+            fi
+            ${SUDO} apk add --no-cache \
+                bash build-base linux-headers flex bison readline-dev zlib-dev \
+                pkgconf perl ccache git util-linux-misc diffutils coreutils \
+                ca-certificates rust cargo
+        else
+            echo "Installing build dependencies (Linux)..."
+            sudo apt-get update
+            sudo apt-get install -y \
+                build-essential libreadline-dev zlib1g-dev flex bison \
+                libxml2-dev libxslt-dev libssl-dev libxml2-utils xsltproc \
+                ccache pkg-config
+        fi
+    else
+        echo "ERROR: Unsupported OS: ${OS}" >&2
+        exit 1
+    fi
+fi
+
+# 3. Verify the toolchain (Rust 1.88+ is required by the workspace).
+for tool in cargo rustc cc make flex bison; do
+    if ! command -v "${tool}" &>/dev/null; then
+        echo "ERROR: Required tool '${tool}' not found in PATH." >&2
+        exit 1
+    fi
+done
+
+RUSTC_VERSION="$(rustc --version | awk '{print $2}')"
+RUSTC_MAJOR="${RUSTC_VERSION%%.*}"
+RUSTC_MINOR="${RUSTC_VERSION#*.}"
+RUSTC_MINOR="${RUSTC_MINOR%%.*}"
+if [ "${RUSTC_MAJOR}" -lt 1 ] || { [ "${RUSTC_MAJOR}" -eq 1 ] && [ "${RUSTC_MINOR}" -lt 88 ]; }; then
+    echo "ERROR: Rust 1.88+ is required (found ${RUSTC_VERSION})." >&2
     exit 1
 fi
 
-# 3. Configure.
+# 4. Configure.
 echo "Configuring PostgreSQL..."
 cd "${POSTGRES_DIR}"
 ./configure --prefix "${PG_INSTALL}" \
@@ -64,7 +105,7 @@ cd "${POSTGRES_DIR}"
     --without-icu \
     --without-selinux
 
-# 4. Build Tiko smgr (staticlib linked into postgres at make time).
+# 5. Build Tiko smgr (staticlib linked into postgres at make time).
 echo "Building Tiko smgr..."
 if ! cargo build --manifest-path "${BASE_DIR}/Cargo.toml" -p smgr; then
     echo "ERROR: Tiko smgr build failed" >&2
@@ -75,12 +116,12 @@ if [ ! -f "${BASE_DIR}/target/debug/libtikosmgr.a" ]; then
     exit 1
 fi
 
-# 5. Build and install.
+# 6. Build and install.
 echo "Building and installing PostgreSQL..."
 if [ "${OS}" = "Darwin" ]; then
     JOBS="$(sysctl -n hw.ncpu)"
 else
-    JOBS="$(nproc)"
+    JOBS="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 fi
 make -j"${JOBS}" && make install
 

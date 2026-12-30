@@ -149,6 +149,30 @@ Run the smoke test:
 ./scripts/test/run_smoke_test.sh
 ```
 
+### Alpine Linux (x86_64)
+
+Alpine 3.24 uses musl; the workspace builds natively against it. Install the
+build dependencies and the Rust toolchain (Alpine 3.24 ships Rust 1.96):
+
+```bash
+apk add --no-cache \
+    bash build-base linux-headers flex bison readline-dev zlib-dev \
+    pkgconf perl ccache git util-linux-misc diffutils coreutils \
+    ca-certificates rust cargo
+```
+
+Build and test as a non-root user (PostgreSQL refuses to run as root). When the
+dependencies are already installed, skip the package step:
+
+```bash
+TIKO_SKIP_DEPS=1 ./scripts/build_postgres.sh
+./scripts/test/run_smoke_test.sh
+```
+
+`.cargo/config.toml` disables the static CRT for
+`x86_64-unknown-linux-musl`, so `libtikoworker.so` and `postgres` share
+Alpine's dynamic musl libc.
+
 Run the large-data test to see compute-storage separation in action:
 
 ```bash
