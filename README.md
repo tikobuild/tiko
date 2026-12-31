@@ -137,10 +137,12 @@ rustup show
 
 ### Storage layer (compute-storage separation)
 
-Build Postgres:
+Build Tiko PostgreSQL and the worker into `target/pg-install`. Both profiles
+share this installation, so the last build selects the installed profile.
 
 ```bash
-./scripts/build_postgres.sh
+./scripts/build_tiko.sh --debug    # default, with PostgreSQL assertions
+./scripts/build_tiko.sh --release  # optimized Rust, without PostgreSQL assertions
 ```
 
 Run the smoke test:
@@ -165,7 +167,7 @@ Build and test as a non-root user (PostgreSQL refuses to run as root). When the
 dependencies are already installed, skip the package step:
 
 ```bash
-TIKO_SKIP_DEPS=1 ./scripts/build_postgres.sh
+TIKO_SKIP_DEPS=1 ./scripts/build_tiko.sh
 ./scripts/test/run_smoke_test.sh
 ```
 

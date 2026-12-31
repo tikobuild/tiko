@@ -1,12 +1,30 @@
 #!/bin/bash
-#
-# Build and install the vendored PostgreSQL (with Tiko patches) into
-# target/pg-install. Run once on a fresh checkout; re-runnable.
-#
-# Usage: ./scripts/build_postgres.sh
-#        TIKO_SKIP_DEPS=1 ./scripts/build_postgres.sh
+# Build Tiko PostgreSQL and its worker into target/pg-install.
 
 set -euo pipefail
+
+usage() {
+    echo "Usage: $0 [--debug|--release] (default: --debug)"
+}
+
+if (( $# > 1 )); then
+    usage >&2
+    exit 2
+fi
+case "${1-debug}" in
+    debug|--debug)
+        profile=debug
+        cargo_profile=dev
+        pg_flags=(--enable-debug --enable-cassert)
+        ;;
+    release|--release)
+        profile=release
+        cargo_profile=release
+        pg_flags=(--disable-debug --disable-cassert)
+        ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -92,11 +110,11 @@ if [ "${RUSTC_MAJOR}" -lt 1 ] || { [ "${RUSTC_MAJOR}" -eq 1 ] && [ "${RUSTC_MINO
 fi
 
 # 4. Configure.
-echo "Configuring PostgreSQL..."
+echo "Configuring Tiko PostgreSQL ($profile)..."
 cd "${POSTGRES_DIR}"
-./configure --prefix "${PG_INSTALL}" \
-    --enable-debug \
-    --enable-cassert \
+# Search the selected profile before the backend Makefile's hard-coded target/debug.
+LDFLAGS="-L${BASE_DIR}/target/${profile} ${LDFLAGS:-}" \
+./configure --prefix "${PG_INSTALL}" "${pg_flags[@]}" \
     --without-openssl \
     --without-systemd \
     --without-libxml \
@@ -107,14 +125,11 @@ cd "${POSTGRES_DIR}"
 
 # 5. Build Tiko smgr (staticlib linked into postgres at make time).
 echo "Building Tiko smgr..."
-if ! cargo build --manifest-path "${BASE_DIR}/Cargo.toml" -p smgr; then
-    echo "ERROR: Tiko smgr build failed" >&2
-    exit 1
-fi
-if [ ! -f "${BASE_DIR}/target/debug/libtikosmgr.a" ]; then
-    echo "ERROR: Rust library libtikosmgr.a not found!" >&2
-    exit 1
-fi
+build_crate() {
+    cargo build --locked --profile "$cargo_profile" --manifest-path "$BASE_DIR/Cargo.toml" -p "$1"
+}
+build_crate smgr
+test -f "$BASE_DIR/target/$profile/libtikosmgr.a"
 
 # 6. Build and install.
 echo "Building and installing PostgreSQL..."
@@ -123,8 +138,15 @@ if [ "${OS}" = "Darwin" ]; then
 else
     JOBS="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 fi
-make -j"${JOBS}" && make install
+# The static archive is absent from the backend's make prerequisites.
+rm -f src/backend/postgres
+make -j"${JOBS}"
+make install
 
-echo
-echo "PostgreSQL installed to ${PG_INSTALL} 🎉"
-echo
+build_crate worker
+extension=so
+if [[ "$OS" == Darwin ]]; then
+    extension=dylib
+fi
+cp "$BASE_DIR/target/$profile/libtikoworker.$extension" "$PG_INSTALL/lib/postgresql/"
+echo "Tiko ($profile) installed to $PG_INSTALL"

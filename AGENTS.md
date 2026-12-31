@@ -19,7 +19,7 @@ Requires Rust 1.88+ (edition 2024). PostgreSQL 18 is a git submodule under
 `postgres/`, patched for Tiko's custom AIO opcodes — it must be initialized.
 
 ```bash
-./scripts/build_postgres.sh   # build vendored/patched PG into target/pg-install (run once)
+./scripts/build_tiko.sh   # build PostgreSQL and the worker (default debug, --release for optimized builds)
 ./scripts/test/run_smoke_test.sh   # primary smoke test: builds smgr + PG + worker, runs make check
 ```
 
@@ -47,7 +47,7 @@ Unit tests run per-crate with `cargo test -p <crate>` (e.g. `core`, `pgsys`).
 
 - **`cargo clippy -p core --all-targets`** is a standard check and must stay at zero
   warnings. `smgr`/`worker`/`cli`/`pgsys` still have pre-existing clippy warnings.
-- **`build_postgres.sh`** installs deps via `apt-get` on Linux and `brew` on
+- **`build_tiko.sh`** installs deps via `apt-get` on Linux and `brew` on
   macOS (auto-detected). On macOS it also checks for Xcode Command Line Tools.
 - **Required env vars**: `run_smoke_test.sh` sets `TIKO_ORG_ID`/`TIKO_DB_ID`/
   `TIKO_PROJECT_ID`/`TIKO_PITR_INTERVAL_SECS`. It also `unset`s
